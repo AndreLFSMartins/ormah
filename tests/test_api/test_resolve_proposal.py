@@ -169,7 +169,7 @@ def test_approving_a_conflict_proposal_still_connects_the_two_nodes(client, engi
 
     assert resp.status_code == 200
     assert resp.json()["conflict_result"] == (
-        f"Created contradicts edge between {id_a[:8]} and {id_b[:8]}"
+        f"Created contradicts edge between {id_a} and {id_b}"
     )
     assert _status_of(engine, proposal_id) == "approved"
     edges_after = engine.db.conn.execute(

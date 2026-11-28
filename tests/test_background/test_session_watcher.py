@@ -6020,3 +6020,76 @@ def test_mcp_feedback_suppresses_the_judge_for_that_event(engine, tmp_path):
 
     assert not mock_llm.called, "an event already confirmed through MCP was judged again"
     assert _lifecycle(engine, node_id) == after_feedback, "the event reinforced twice"
+
+
+# --- Usage detection by node id (#280) --------------------------------------
+
+_USAGE_ROW = {
+    "node_id": "97acbe8e-1234-4abc-8def-0123456789ab",
+    "title": "Qq",
+    "content": "",
+    "prompt_text": "",
+}
+
+
+def test_usage_detection_matches_the_full_id():
+    from ormah.background.session_watcher import _node_usage_evidence
+
+    response = "Per memory 97acbe8e-1234-4abc-8def-0123456789ab, the port is fixed."
+
+    referenced, strength, evidence = _node_usage_evidence(_USAGE_ROW, response)
+
+    assert referenced and strength == signal_strength.VERBATIM_NODE_ID
+    assert evidence == {
+        "match": "node_id",
+        "node_id": _USAGE_ROW["node_id"],
+        "short_id": "97acbe8e",
+    }
+
+
+def test_usage_detection_still_matches_a_legacy_short_id():
+    """Transcripts from before the whisper showed Full ids cite the 8-character prefix."""
+    from ormah.background.session_watcher import _node_usage_evidence
+
+    referenced, strength, evidence = _node_usage_evidence(
+        _USAGE_ROW, "As memory 97ACBE8E says, the port is fixed."
+    )
+
+    assert referenced and strength == signal_strength.VERBATIM_NODE_ID
+    assert evidence == {"match": "node_id", "short_id": "97acbe8e"}
+
+
+def test_usage_detection_ignores_an_unrelated_response():
+    from ormah.background.session_watcher import _node_usage_evidence
+
+    referenced, _, evidence = _node_usage_evidence(_USAGE_ROW, "Nothing relevant here.")
+
+    assert not referenced
+    assert evidence["match"] == "none"
+
+
+def test_usage_detection_does_not_credit_a_memory_for_another_ones_full_id():
+    """Two memories can share a Short id. A response citing one of them by Full id
+    contains the other's Short id too, and must not count as a citation of it."""
+    from ormah.background.session_watcher import _node_usage_evidence
+
+    response = "Per memory 97acbe8e-9999-4abc-8def-0123456789ff, the port is fixed."
+
+    referenced, _, evidence = _node_usage_evidence(_USAGE_ROW, response)
+
+    assert not referenced
+    assert evidence["match"] == "none"
+
+
+def test_usage_detection_credits_a_bare_short_id_next_to_another_full_id():
+    from ormah.background.session_watcher import _node_usage_evidence
+
+    response = (
+        "Memory 97acbe8e-9999-4abc-8def-0123456789ff is unrelated; "
+        "memory 97acbe8e says the port is fixed."
+    )
+
+    referenced, _, evidence = _node_usage_evidence(_USAGE_ROW, response)
+
+    assert referenced
+    assert evidence == {"match": "node_id", "short_id": "97acbe8e"}

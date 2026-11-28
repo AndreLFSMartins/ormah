@@ -202,7 +202,7 @@ class TestApplyMaintenanceResults:
         counts = engine.apply_maintenance_results({})
         assert counts == {
             "edges": 0, "merges": 0, "consolidations": 0, "skipped": 0, "rejected": 0,
-            "errors": [],
+            "unresolved": 0, "errors": [],
         }
 
 

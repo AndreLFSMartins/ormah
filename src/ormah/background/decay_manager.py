@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from ormah import lifecycle
 from ormah.background.memory_lock import RestoredUnderfoot, restore_aware_job
 from ormah.models.node import Tier, UpdateNodeRequest
+from ormah.store.file_store import UnresolvedNodeReference
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +116,13 @@ def run_decay(engine, epoch: int) -> None:
             with engine.memory_operation_at(epoch):
                 if not _still_decays(engine, row["id"], datetime.now(timezone.utc), settings):
                     continue
-                result = engine.update_node(row["id"], UpdateNodeRequest(tier=Tier.archival))
+                try:
+                    result = engine.update_node(row["id"], UpdateNodeRequest(tier=Tier.archival))
+                except UnresolvedNodeReference as exc:
+                    # Its file will not parse: not demoted, and not counted as demoted.
+                    # One unreadable file must not end the run for every other node.
+                    logger.warning("Decay manager could not demote %s: %s", row["id"], exc)
+                    continue
                 if result:
                     demoted += 1
 

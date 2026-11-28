@@ -8,6 +8,7 @@ import logging
 import time
 
 from ormah.background.memory_lock import RestoredUnderfoot, restore_aware_job
+from ormah.store.file_store import UnresolvedNodeReference
 
 logger = logging.getLogger(__name__)
 
@@ -339,7 +340,12 @@ def _apply_consolidation(
                     "Consolidation left %s alone: tier changed since the snapshot", node_id[:8])
                 continue
             engine._mark_superseded(node_id, new_id)
-            engine.update_node(node_id, UpdateNodeRequest(tier=Tier.archival))
+            try:
+                engine.update_node(node_id, UpdateNodeRequest(tier=Tier.archival))
+            except UnresolvedNodeReference as exc:
+                # The source's file will not parse. Skip its demotion, as the nullable
+                # load this replaced did, and keep demoting the rest of the cluster.
+                logger.warning("Consolidation could not demote %s: %s", node_id, exc)
 
         return new_id
 
