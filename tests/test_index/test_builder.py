@@ -775,7 +775,8 @@ def test_no_background_job_takes_l_mem_inside_a_write_transaction(engine):
     fake_conflict_false = json.dumps({
         "same_subject": True, "conflict": False, "type": "none", "explanation": "n/a"})
     fake_dup_true = json.dumps({
-        "is_duplicate": True, "merged_title": "merged", "merged_content": "merged content"})
+        "is_duplicate": True, "merged_title": "merged", "merged_content": "merged content",
+        "reason": "same fact"})
     fake_dup_false = json.dumps({"is_duplicate": False, "reason": "distinct"})
     fake_consolidate = json.dumps({
         "title": "merged", "summary": "merged content", "type": "fact"})
