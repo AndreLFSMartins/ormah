@@ -67,6 +67,10 @@ logger = logging.getLogger(__name__)
 # the agent looked at and chose not to link.
 _MAINTENANCE_EDGE_TYPES = frozenset({"none", *(edge.value for edge in EdgeType)})
 
+# The only types whose about_self label is trusted when the Extractor set it:
+# small ones label almost everything (#61).
+SELF_LABEL_TYPES = frozenset({NodeType.person, NodeType.preference})
+
 # Edge type factors for spreading activation scoring.
 # Higher factor = tighter structural link = more activation propagated.
 _EMBEDDING_SCHEMA_VERSION = 2
@@ -2559,6 +2563,9 @@ class MemoryEngine:
             )
 
         kept, removed = self._pick_keeper(node_a, node_b)
+        if removed.id == self.user_node_id:
+            # user_node_id and every about_self edge hang on the self node: never remove it.
+            kept, removed = removed, kept
 
         # Apply LLM-generated merged content if provided
         if merged_content is not None:
@@ -2610,10 +2617,29 @@ class MemoryEngine:
                 continue
             if candidate.superseded_by == removed.id:
                 marked_in_markdown.add(candidate.id)
+
+        # about_self is not unioned like the other tags: its tag and its edge follow one
+        # rule. The self node itself is never labelled.
+        carry_label = explicit_label = drop_kept_label = False
+        if kept.id != self.user_node_id:
+            carry_label, explicit_label = self.carried_self_label(
+                [kept.id, removed.id], kept.type
+            )
+            # Not carried means that a label already on the kept node is not valid either.
+            drop_kept_label = not carry_label
+        if drop_kept_label:
+            if "about_self" in kept.tags and kept.space is None:
+                kept.space_locked = False  # the label is what locked it global (#22)
+            kept.tags = [t for t in kept.tags if t != "about_self"]
+
         # Merge tags from removed into kept
-        removed_tags = set(removed.tags) - set(kept.tags)
-        if removed_tags:
-            kept.tags.extend(sorted(removed_tags))
+        incoming_tags = set(removed.tags) - {"about_self"}
+        if carry_label:
+            incoming_tags.add("about_self")
+        kept.tags.extend(sorted(incoming_tags - set(kept.tags)))
+        if explicit_label:
+            # Tagged auto-ingested, the kept node would lose this label in a later merge.
+            kept.tags = [t for t in kept.tags if t != "auto-ingested"]
 
         # Save kept node, re-index, re-embed
         # NOTE: index_single calls _remove_node internally which wipes edges,
@@ -2626,6 +2652,11 @@ class MemoryEngine:
         with self.db.transaction() as conn:
             # Delete removed node from index
             self.builder._remove_node(removed.id)
+            if drop_kept_label:
+                conn.execute(
+                    "DELETE FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = ?",
+                    (self.user_node_id, kept.id, EdgeType.defines.value),
+                )
 
             # Remap edges: point removed→kept (skip self-loops and duplicates)
             # Done AFTER index_single since that rebuilds the kept node's OWN edges. Since #123
@@ -2654,6 +2685,16 @@ class MemoryEngine:
                 # below (which matches c.target == removed.id) of anything to prune.
                 if edge["source_id"] != removed.id:
                     affected_node_ids.add(edge["source_id"])
+
+                # Skip the removed node's about_self edge when its label is not carried.
+                # The self node's markdown keeps the entry: the index ignores a missing
+                # target, and undo_merge brings that target back.
+                if (
+                    not carry_label
+                    and edge["source_id"] == self.user_node_id
+                    and edge["edge_type"] == EdgeType.defines.value
+                ):
+                    continue
 
                 # Skip if edge already exists in either direction
                 existing = conn.execute(
@@ -2758,6 +2799,13 @@ class MemoryEngine:
             new_connections: list = []
             updated = False
             for c in neighbor.connections:
+                if (
+                    not carry_label
+                    and node_id == self.user_node_id
+                    and c.edge == EdgeType.defines
+                ):
+                    new_connections.append(c)  # the about_self edge the remap above skipped
+                    continue
                 if c.target == removed.id:
                     if c.edge in existing_kept_edges:
                         # Neighbour already declares this edge type toward kept: retargeting
@@ -2782,6 +2830,34 @@ class MemoryEngine:
                 neighbor.connections = new_connections
                 neighbor.touch_updated()
                 self.file_store.save(neighbor)
+
+        # The markdown side of the kept node's dropped label, or a rebuild restores the edge.
+        self_node = (
+            self.file_store.load(self.user_node_id)
+            if drop_kept_label and self.user_node_id else None
+        )
+        if self_node:
+            remaining = [
+                c for c in self_node.connections
+                if (c.target, c.edge) != (kept.id, EdgeType.defines)
+            ]
+            if len(remaining) != len(self_node.connections):
+                self_node.connections = remaining
+                self_node.touch_updated()
+                self.file_store.save(self_node)
+
+        # The edge remap covers a removed node that had the edge. This covers a label
+        # that had only the tag. connect() keeps one markdown entry per edge.
+        if carry_label and self.user_node_id and not self.db.conn.execute(
+            "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+            (self.user_node_id, kept.id),
+        ).fetchone():
+            self.connect(ConnectRequest(
+                source_id=self.user_node_id,
+                target_id=kept.id,
+                edge=EdgeType.defines,
+                weight=1.0,
+            ))
 
         # Markdown side of the supersession redirect: the promotion gate reads the
         # file, so the row alone is not enough. `updated` advances — unlike
@@ -3411,6 +3487,41 @@ class MemoryEngine:
             except Exception as e:
                 logger.warning("Onboarding nudge check failed: %s", e)
         return ""
+
+    def carried_self_label(self, source_ids: list[str], node_type: NodeType) -> tuple[bool, bool]:
+        """Decide whether a node built from *source_ids* gets their about_self label.
+
+        Returns (carried, explicit). The label is explicit when a source that has it is
+        not tagged auto-ingested; otherwise only the types in SELF_LABEL_TYPES carry it.
+        A source has the label by its tag or by its edge. The edge is also read from the
+        self node's markdown: re-indexing a node drops its incoming edges from the index.
+        """
+        self_node = self.file_store.load(self.user_node_id) if self.user_node_id else None
+        linked = {
+            c.target for c in (self_node.connections if self_node else ())
+            if c.edge == EdgeType.defines
+        }
+        in_markdown = [i for i in source_ids if i in linked]
+        placeholders = ",".join("?" * len(source_ids))
+        labelled = self.db.conn.execute(
+            f"""
+            SELECT EXISTS (
+                SELECT 1 FROM node_tags WHERE node_id = n.id AND tag = 'auto-ingested'
+            ) AS ingested
+            FROM nodes n
+            WHERE n.id IN ({placeholders}) AND (
+                EXISTS (SELECT 1 FROM node_tags WHERE node_id = n.id AND tag = 'about_self')
+                OR EXISTS (
+                    SELECT 1 FROM edges
+                    WHERE source_id = ? AND target_id = n.id AND edge_type = 'defines'
+                )
+                OR n.id IN ({",".join("?" * len(in_markdown))})
+            )
+            """,
+            [*source_ids, self.user_node_id, *in_markdown],
+        ).fetchall()
+        explicit = any(not row["ingested"] for row in labelled)
+        return explicit or (bool(labelled) and node_type in SELF_LABEL_TYPES), explicit
 
     def _link_to_self(self, node: MemoryNode) -> None:
         """Create a defines edge from self node to the given node."""
@@ -4139,13 +4250,22 @@ class MemoryEngine:
 
             tags = (mem.get("tags") or []) + ["auto-ingested"] + (extra_tags or [])
 
+            # The Extractor may send the label as a tag, and the flag as a string such
+            # as "false".
+            about_self = node_type in SELF_LABEL_TYPES and (
+                str(mem.get("about_self")).lower() == "true" or "about_self" in tags
+            )
+            tags = [t for t in tags if t != "about_self"]
+            if about_self:
+                tags.append("about_self")
+
             if dry_run:
                 created.append({
                     "title": mem_title,
                     "content": mem_content,
                     "type": node_type.value,
                     "tags": tags,
-                    "about_self": bool(mem.get("about_self")),
+                    "about_self": about_self,
                     "confidence": confidence,
                 })
                 continue
@@ -4166,7 +4286,7 @@ class MemoryEngine:
                     title=mem_title,
                     tags=tags,
                     space=space,
-                    about_self=bool(mem.get("about_self")),
+                    about_self=about_self,
                     confidence=confidence,
                 )
                 node_id, _ = self.remember(req, agent_id=agent_id or "ingester")
