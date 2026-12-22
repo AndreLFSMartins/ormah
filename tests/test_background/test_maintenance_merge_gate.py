@@ -84,7 +84,7 @@ class TestMergeGate:
         )
 
         assert counts["merges"] == 0
-        assert counts["rejected"] == 1
+        assert len(counts["errors"]) == 1
         assert {n: _state(engine, n) for n in three} == before
 
     def test_ids_outside_the_offered_pair_are_rejected_even_with_good_content(
@@ -99,7 +99,7 @@ class TestMergeGate:
             issued=_issued((keep, other), cluster=(outsider,)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (0, 1)
+        assert (counts["merges"], len(counts["errors"])) == (0, 1)
         assert {n: _state(engine, n) for n in three} == before
 
     @pytest.mark.parametrize(
@@ -115,7 +115,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (0, 1)
+        assert (counts["merges"], len(counts["errors"])) == (0, 1)
         assert (_state(engine, keep), _state(engine, other)) == before
 
     @pytest.mark.parametrize("content", ["    \n", "placeholder", "  Placeholder\n"])
@@ -133,7 +133,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (0, 1)
+        assert (counts["merges"], len(counts["errors"])) == (0, 1)
         assert (_state(engine, keep), _state(engine, other)) == before
 
     def test_content_shorter_than_the_shorter_source_is_rejected(self, engine, three):
@@ -147,7 +147,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (0, 1)
+        assert (counts["merges"], len(counts["errors"])) == (0, 1)
         assert (_state(engine, keep), _state(engine, other)) == before
 
     def test_content_as_long_as_the_shorter_source_is_applied(self, engine, three):
@@ -160,7 +160,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (1, 0)
+        assert (counts["merges"], len(counts["errors"])) == (1, 0)
 
     def test_offered_pair_in_reverse_order_is_applied(self, engine, three):
         keep, other, _ = three
@@ -171,7 +171,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (1, 0)
+        assert (counts["merges"], len(counts["errors"])) == (1, 0)
         survivors = [n for n in (keep, other) if engine.file_store.load(n) is not None]
         assert len(survivors) == 1
         assert _state(engine, survivors[0]) == ("merged", GOOD_CONTENT)
@@ -186,7 +186,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (1, 0)
+        assert (counts["merges"], len(counts["errors"])) == (1, 0)
 
     def test_a_rejected_merge_does_not_stop_the_rest_of_the_submission(self, engine):
         a, b, c, d = _seed(
@@ -211,12 +211,15 @@ class TestMergeGate:
                                     "content": "Gamma and Delta both cover the second topic.",
                                     "type": "fact"}],
             },
-            # c and d are issued as a cluster: the edge and the consolidation are in the batch.
-            issued=_issued((a, b), cluster=(c, d)),
+            # c and d are issued twice: as a link pair for the edge, as a cluster for the consolidation.
+            issued={
+                **_issued((a, b), cluster=(c, d)),
+                "link_candidates": _issued((c, d))["merge_candidates"],
+            },
         )
 
         assert (
-            counts["edges"], counts["merges"], counts["consolidations"], counts["rejected"]
+            counts["edges"], counts["merges"], counts["consolidations"], len(counts["errors"])
         ) == (1, 1, 1, 1)
         assert engine.file_store.load(c) is not None
 
@@ -228,7 +231,7 @@ class TestMergeGate:
                          "merged_title": "t", "merged_content": "placeholder"}]},
         )
 
-        assert (counts["merges"], counts["rejected"]) == (0, 1)
+        assert (counts["merges"], len(counts["errors"])) == (0, 1)
         assert engine.file_store.load(keep) is not None
         assert engine.file_store.load(other) is not None
 
@@ -240,7 +243,7 @@ class TestMergeGate:
             issued=_issued((keep, other)),
         )
 
-        assert (counts["merges"], counts["rejected"]) == (1, 0)
+        assert (counts["merges"], len(counts["errors"])) == (1, 0)
 
 
 class _ObservedManager(MaintenanceManager):
@@ -290,5 +293,5 @@ def test_phase2_checks_merges_against_the_batches_phase1_issued(engine, three, m
 
     status = manager.get_status(grant["job_id"])
     assert status["status"] == "completed"
-    assert (status["apply_summary"]["merges"], status["apply_summary"]["rejected"]) == (0, 1)
+    assert (status["apply_summary"]["merges"], len(status["apply_summary"]["errors"])) == (0, 1)
     assert engine.file_store.load(outsider) is not None
