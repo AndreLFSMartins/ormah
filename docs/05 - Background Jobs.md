@@ -84,14 +84,16 @@ Duplicate detection uses a composite score built from:
 
 Instead it:
 
-1. chooses a keeper node
-2. optionally overwrites the keeper's title/content with merged content
-3. snapshots the removed node for undo
+1. chooses a keeper node, or keeps the one the maintenance agent named
+2. snapshots both nodes for undo
+3. optionally overwrites the keeper's title/content with merged content
 4. remaps edges from removed -> kept
 5. soft-deletes the removed markdown node
 6. records merge history
 
 In other words, duplicate merging keeps one existing node, updates it if needed, and removes the other; it does not create a separate canonical merged node.
+
+`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access or a score that the keeper gained since is not an edit; undo keeps it.
 
 ## Consolidator
 

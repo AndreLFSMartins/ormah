@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from ormah.background.maintenance_manager import MaintenanceManager
-from ormah.models.node import CreateNodeRequest, NodeType
+from ormah.models.node import CreateNodeRequest, NodeType, UpdateNodeRequest
 
 GOOD_CONTENT = (
     "The nightly export job writes one compressed archive per day to the shared bucket. "
@@ -37,18 +37,22 @@ def _seed(engine, *contents: str) -> list[str]:
     return ids
 
 
-def _ref(node_id: str) -> dict:
-    return {"id": node_id, "title": "", "type": "fact", "space": "", "content": ""}
+def _shown(engine, node_id: str) -> dict:
+    """The node as Phase 1 shows it when it cuts nothing."""
+    node = engine.file_store.load(node_id)
+    return {"id": node_id, "title": node.title, "type": node.type.value,
+            "space": node.space or "", "content": node.content, "complete": True}
 
 
-def _issued(*merge_pairs: tuple[str, str], cluster: tuple[str, ...] = ()) -> dict:
+def _issued(engine, *merge_pairs: tuple[str, str], cluster: tuple[str, ...] = ()) -> dict:
     return {
         "link_candidates": [],
         "conflict_candidates": [],
         "merge_candidates": [
-            {"node_a": _ref(a), "node_b": _ref(b), "similarity": 0.84} for a, b in merge_pairs
+            {"node_a_id": a, "node_b_id": b, "similarity": 0.84} for a, b in merge_pairs
         ],
-        "consolidation_clusters": [[_ref(n) for n in cluster]] if cluster else [],
+        "nodes": {n: _shown(engine, n) for pair in merge_pairs for n in pair},
+        "consolidation_clusters": [[_shown(engine, n) for n in cluster]] if cluster else [],
     }
 
 
@@ -80,7 +84,7 @@ class TestMergeGate:
             {"merges": [{"keep_id": keep, "discard_id": outsider,
                          "merged_title": "nightly export writes one archive per day",
                          "merged_content": "placeholder"}]},
-            issued=_issued((keep, other), cluster=(outsider,)),
+            issued=_issued(engine, (keep, other), cluster=(outsider,)),
         )
 
         assert counts["merges"] == 0
@@ -96,7 +100,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": outsider,
                          "merged_title": "t", "merged_content": GOOD_CONTENT}]},
-            issued=_issued((keep, other), cluster=(outsider,)),
+            issued=_issued(engine, (keep, other), cluster=(outsider,)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (0, 1)
@@ -112,7 +116,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": other,
                          "merged_title": "t", "merged_content": content}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (0, 1)
@@ -130,7 +134,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": other,
                          "merged_title": "t", "merged_content": content}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (0, 1)
@@ -144,7 +148,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": other,
                          "merged_title": "t", "merged_content": "x" * (shorter - 1)}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (0, 1)
@@ -157,7 +161,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": other,
                          "merged_title": "t", "merged_content": "x" * shorter}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (1, 0)
@@ -168,7 +172,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": other, "discard_id": keep,
                          "merged_title": "merged", "merged_content": GOOD_CONTENT}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (1, 0)
@@ -183,7 +187,7 @@ class TestMergeGate:
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep[:8], "discard_id": other[:8],
                          "merged_title": "merged", "merged_content": GOOD_CONTENT}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (1, 0)
@@ -213,8 +217,8 @@ class TestMergeGate:
             },
             # c and d are issued twice: as a link pair for the edge, as a cluster for the consolidation.
             issued={
-                **_issued((a, b), cluster=(c, d)),
-                "link_candidates": _issued((c, d))["merge_candidates"],
+                **_issued(engine, (a, b), cluster=(c, d)),
+                "link_candidates": _issued(engine, (c, d))["merge_candidates"],
             },
         )
 
@@ -240,10 +244,79 @@ class TestMergeGate:
 
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": keep, "discard_id": other}]},
-            issued=_issued((keep, other)),
+            issued=_issued(engine, (keep, other)),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (1, 0)
+
+
+class TestMergeSourcesMatchPhase1:
+
+    @staticmethod
+    def _submit(engine, keep, other, issued) -> dict:
+        return engine.apply_maintenance_results(
+            {"merges": [{"keep_id": keep, "discard_id": other, "merged_title": "merged",
+                         "merged_content": GOOD_CONTENT}]},
+            issued=issued,
+        )
+
+    @staticmethod
+    def _assert_refused(engine, counts, nodes, before, expected_reason):
+        assert (counts["merges"], counts["refused_merges"]) == (0, 1)
+        assert [e["reason"] for e in counts["errors"]] == [expected_reason]
+        assert [engine.file_store.load(n) for n in nodes] == before
+        checked = engine.db.conn.execute("SELECT COUNT(*) FROM auto_link_checked").fetchone()[0]
+        assert checked == 0
+
+    @pytest.mark.parametrize("position", [0, 1])
+    @pytest.mark.parametrize("field,value", [
+        ("title", "a new title"),
+        ("content", "The nightly export job was replaced by a stream."),
+        ("type", NodeType.decision),
+        ("space", "another-space"),
+    ])
+    def test_a_source_changed_after_phase1_is_refused(
+        self, engine, three, position, field, value
+    ):
+        pair = three[:2]
+        issued = _issued(engine, pair)
+        engine.update_node(pair[position], UpdateNodeRequest(**{field: value}))
+        before = [engine.file_store.load(n) for n in pair]
+
+        counts = self._submit(engine, *pair, issued)
+
+        self._assert_refused(
+            engine, counts, pair, before, f"{pair[position]} changed after Phase 1 ({field})"
+        )
+
+    def test_a_source_not_shown_in_full_is_refused(self, engine, three):
+        pair = three[:2]
+        issued = _issued(engine, pair)
+        issued["nodes"][pair[1]]["complete"] = False
+        before = [engine.file_store.load(n) for n in pair]
+
+        counts = self._submit(engine, *pair, issued)
+
+        self._assert_refused(
+            engine, counts, pair, before, f"{pair[1]} was not shown in full in Phase 1"
+        )
+
+    def test_a_merge_written_before_an_earlier_merge_rewrote_its_keeper_is_refused(
+        self, engine, three
+    ):
+        """The second merged_content does not hold what the first merge added."""
+        keep, first, second = three
+        counts = engine.apply_maintenance_results(
+            {"merges": [
+                {"keep_id": keep, "discard_id": first, "merged_content": GOOD_CONTENT},
+                {"keep_id": keep, "discard_id": second, "merged_content": GOOD_CONTENT + "!"},
+            ]},
+            issued=_issued(engine, (keep, first), (keep, second)),
+        )
+
+        assert (counts["merges"], counts["refused_merges"]) == (1, 1)
+        assert engine.file_store.load(keep).content == GOOD_CONTENT
+        assert engine.file_store.load(second) is not None
 
 
 class _ObservedManager(MaintenanceManager):
@@ -294,4 +367,35 @@ def test_phase2_checks_merges_against_the_batches_phase1_issued(engine, three, m
     status = manager.get_status(grant["job_id"])
     assert status["status"] == "completed"
     assert (status["apply_summary"]["merges"], len(status["apply_summary"]["errors"])) == (0, 1)
+    assert status["apply_summary"]["refused_merges"] == 1
     assert engine.file_store.load(outsider) is not None
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_phase2_applies_an_issued_merge_only_while_its_sources_are_unchanged(
+    engine, three, monkeypatch, edited
+):
+    """The whole route: the finder's rows, the job's batches, and the check against them."""
+    from ormah.background import duplicate_merger
+
+    keep, other, _ = three
+    rows = {
+        r["id"]: dict(r)
+        for r in engine.db.conn.execute("SELECT id, title, type, space, content FROM nodes")
+    }
+    pair = {"node_a": rows[keep], "node_b": rows[other], "similarity": 0.84}
+    monkeypatch.setattr(duplicate_merger, "_find_merge_candidates", lambda engine, limit: [pair])
+    manager = _ObservedManager(engine)
+    grant = manager.start_phase1()
+    assert manager.prepared.wait(5)
+    if edited:
+        engine.update_node(other, UpdateNodeRequest(content="Edited while the agent was reading."))
+
+    manager.submit_results(
+        {"merges": [{"keep_id": keep, "discard_id": other, "merged_content": GOOD_CONTENT}]},
+        job_id=grant["job_id"],
+    )
+    assert manager.finished.wait(5)
+
+    summary = manager.get_status(grant["job_id"])["apply_summary"]
+    assert (summary["merges"], summary["refused_merges"]) == ((0, 1) if edited else (1, 0))

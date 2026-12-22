@@ -98,7 +98,12 @@ claim receives HTTP 200 with `status: "busy"` and a stop message, without the ac
 receipt or batches. Poll `GET /agent/maintenance?job_id=<receipt>` (receipt required),
 or POST `{"job_id": "<receipt>"}`, until `awaiting_results` returns `batches` and UTC
 `expires_at`. The batches contain `link_candidates`, `conflict_candidates`,
-`merge_candidates`, `consolidation_clusters`, and `summary`.
+`merge_candidates`, `consolidation_clusters`, `nodes`, and `summary`.
+
+`nodes` holds each memory of the issued pairs once, keyed by id; a pair names its two by
+`node_a_id` and `node_b_id`. A memory of a conflict or merge pair carries its full
+content; if the pair does not fit the budget, it stays out of the run. A memory that only
+link pairs use can be cut: then `complete` is false and the cut text ends with ` … [cut]`.
 
 Only analysis expires: its monotonic deadline starts when preparation finishes,
 30 minutes by default (`ORMAH_MAINTENANCE_TIMEOUT_MINUTES`, positive integer).
@@ -114,13 +119,17 @@ successful application records `last_maintenance_run` and releases the reservati
 The MCP adapter presents completion as `{"status": "applied", "job_id": "...",
 "summary": {...}}`; the HTTP route returns the job state.
 
-The summary counts `edges`, `merges`, `consolidations`, `skipped` and `unresolved`,
+The summary counts `edges`, `merges`, `refused_merges`, `consolidations`, `skipped` and
+`unresolved`,
 and lists each item that did not apply in `errors` as `{kind, ids, reason}`. An item
 changes nothing when an id does not resolve to one memory, or when it does not match
 what the job issued: an edge needs a link or conflict pair (or a merge pair, with
 `none`), a merge needs a merge pair, and a consolidation needs nodes of one cluster.
 A merge is also refused when `merged_content` is empty, is `placeholder`, or is
-shorter than the shorter source. An exception while applying an item is listed the
+shorter than the shorter source, when a source was not shown in full, or when its title,
+content, type or space changed after Phase 1. A refused merge counts in `refused_merges`
+and records no verdict, so the pair comes back in a later run. An applied merge keeps the
+node named in `keep_id`. An exception while applying an item is listed the
 same way. The rest of the submission still applies.
 
 Missing/wrong/expired receipts and duplicate submissions return HTTP 409; a lost

@@ -203,8 +203,8 @@ class TestApplyMaintenanceResults:
     def test_empty_results_ok(self, engine):
         counts = engine.apply_maintenance_results({})
         assert counts == {
-            "edges": 0, "merges": 0, "consolidations": 0, "skipped": 0, "unresolved": 0,
-            "errors": [],
+            "edges": 0, "merges": 0, "refused_merges": 0, "consolidations": 0, "skipped": 0,
+            "unresolved": 0, "errors": [],
         }
 
 
@@ -227,11 +227,11 @@ class TestGetMaintenanceBatches:
         engine.settings.auto_link_similarity_threshold = 0.0
         batches = engine.get_maintenance_batches()
         for candidate in batches["link_candidates"]:
-            for key in ("node_a", "node_b", "similarity"):
+            for key in ("node_a_id", "node_b_id", "similarity"):
                 assert key in candidate
-            for field in ("id", "title", "type", "space", "content"):
-                assert field in candidate["node_a"]
-                assert field in candidate["node_b"]
+            for field in ("id", "title", "type", "space", "content", "complete"):
+                assert field in batches["nodes"][candidate["node_a_id"]]
+                assert field in batches["nodes"][candidate["node_b_id"]]
 
     def test_content_truncated_to_400(self, engine):
         long_content = "x" * 600
@@ -239,8 +239,8 @@ class TestGetMaintenanceBatches:
         nid, _ = engine.remember(req)
         batches = engine.get_maintenance_batches()
         for c in batches["link_candidates"]:
-            for node in (c["node_a"], c["node_b"]):
-                assert len(node["content"]) <= 400
+            for node_id in (c["node_a_id"], c["node_b_id"]):
+                assert len(batches["nodes"][node_id]["content"]) <= 400
 
     def _read_stamp(self, engine):
         row = engine.db.conn.execute(
@@ -548,13 +548,8 @@ class TestConsolidationBatchFidelity:
                     checked += 1
         assert checked >= 2, "seeded nodes never appeared in a cluster"
 
-    def test_norm_truncates_screening_batches(self, engine, monkeypatch):
-        """The over-fix guard: it must fail if _norm stops truncating screening.
-
-        It monkeypatches the finder because the real one already slices to 400 in
-        `_node_dict` (auto_linker.py:154), so asserting on its output would stay
-        green even with _norm's limit removed. Both council peers found that.
-        """
+    def test_memory_used_only_by_a_link_pair_is_cut(self, engine, monkeypatch):
+        """The over-fix guard: a memory that only a link pair uses stays an excerpt."""
         import ormah.background.auto_linker as auto_linker
 
         long_node = {
@@ -575,8 +570,9 @@ class TestConsolidationBatchFidelity:
 
         assert batches["link_candidates"], "monkeypatched finder produced nothing"
         for candidate in batches["link_candidates"]:
-            for node in (candidate["node_a"], candidate["node_b"]):
-                assert len(node["content"]) == 400, "screening batches must stay truncated"
+            for node_id in (candidate["node_a_id"], candidate["node_b_id"]):
+                content = batches["nodes"][node_id]["content"]
+                assert len(content) == 400, "screening batches must stay truncated"
 
     def test_oversized_cluster_is_trimmed_in_the_batch(self, engine, monkeypatch):
         """A cluster over budget reaches the batch as a prefix, contents intact."""
@@ -672,15 +668,18 @@ class TestConsolidationBatchFidelity:
         assert checked >= 2, "seeded nodes never appeared in a cluster"
 
 
-def _issued(*clusters: list[str], link=(), conflict=(), merge=()) -> dict:
+def _issued(engine, *clusters: list[str], link=(), conflict=(), merge=()) -> dict:
     """Phase 1 batches that issued these node ids, shaped like get_maintenance_batches."""
     def node(nid: str) -> dict:
-        return {"id": nid, "title": "", "type": "fact", "space": "", "content": ""}
+        n = engine.file_store.load(nid)
+        return {"id": nid, "title": n.title, "type": n.type.value, "space": n.space or "",
+                "content": n.content, "complete": True}
 
     def candidates(pairs) -> list[dict]:
-        return [{"node_a": node(a), "node_b": node(b), "similarity": 0.9} for a, b in pairs]
+        return [{"node_a_id": a, "node_b_id": b, "similarity": 0.9} for a, b in pairs]
 
     return {
+        "nodes": {n: node(n) for pair in (*link, *conflict, *merge) for n in pair},
         "link_candidates": candidates(link),
         "conflict_candidates": candidates(conflict),
         "merge_candidates": candidates(merge),
@@ -708,7 +707,7 @@ class TestApplyMaintenanceResultsRejects:
             {"consolidations": [
                 {"node_ids": submitted, "title": "Typo cluster", "content": "x", "type": "fact"},
             ]},
-            issued=_issued(ids),
+            issued=_issued(engine, ids),
         )
 
         assert counts["consolidations"] == 0
@@ -727,7 +726,7 @@ class TestApplyMaintenanceResultsRejects:
 
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": a, "discard_id": stranger, "merged_content": "both"}]},
-            issued=_issued(merge=[(a, b)]),
+            issued=_issued(engine, merge=[(a, b)]),
         )
 
         assert counts["merges"] == 0
@@ -745,7 +744,7 @@ class TestApplyMaintenanceResultsRejects:
 
         counts = engine.apply_maintenance_results(
             {"edges": [{"node_a_id": a, "node_b_id": typo, "edge_type": "none", "reason": ""}]},
-            issued=_issued(link=[(a, b)]),
+            issued=_issued(engine, link=[(a, b)]),
         )
 
         assert counts["skipped"] == 0
@@ -766,7 +765,7 @@ class TestApplyMaintenanceResultsRejects:
                 "merges": [{"keep_id": c[:8], "discard_id": d[:8]}],
                 "consolidations": [{"node_ids": [e[:8], f], "title": "T", "content": "x"}],
             },
-            issued=_issued([e, f], link=[(a, b)], merge=[(c, d)]),
+            issued=_issued(engine, [e, f], link=[(a, b)], merge=[(c, d)]),
         )
 
         assert counts["errors"] == []
@@ -784,7 +783,7 @@ class TestApplyMaintenanceResultsRejects:
                     {"node_ids": [a, _mistype(c)], "title": "T", "content": "x", "type": "fact"},
                 ],
             },
-            issued=_issued([a, c], link=[(a, b)]),
+            issued=_issued(engine, [a, c], link=[(a, b)]),
         )
 
         assert counts["edges"] == 1
@@ -814,10 +813,9 @@ class TestApplyMaintenanceResultsRejects:
 
         counts = engine.apply_maintenance_results({"merges": [merge, dict(merge)]})
 
-        gone = a if engine.graph.get_node(a) is None else b  # _pick_keeper chose the other
         assert counts["merges"] == 1
         assert counts["errors"] == [
-            {"kind": "merge", "ids": [a, b], "reason": f"node not found: {gone}"},
+            {"kind": "merge", "ids": [a, b], "reason": f"node not found: {b}"},
         ]
 
     def test_apply_time_exception_is_reported(self, engine):
@@ -847,7 +845,7 @@ class TestApplyMaintenanceResultsChecksRoles:
 
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": a, "discard_id": c}]},
-            issued=_issued(link=[(a, b)], merge=[(c, d)]),
+            issued=_issued(engine, link=[(a, b)], merge=[(c, d)]),
         )
 
         assert counts["merges"] == 0
@@ -860,7 +858,7 @@ class TestApplyMaintenanceResultsChecksRoles:
         a, b = _seed_similar_nodes(engine, 2)
 
         counts = engine.apply_maintenance_results(
-            {"merges": [{"keep_id": a, "discard_id": b}]}, issued=_issued(link=[(a, b)]),
+            {"merges": [{"keep_id": a, "discard_id": b}]}, issued=_issued(engine, link=[(a, b)]),
         )
 
         assert (counts["merges"], len(counts["errors"])) == (0, 1)
@@ -869,7 +867,7 @@ class TestApplyMaintenanceResultsChecksRoles:
         a, b = _seed_similar_nodes(engine, 2)
 
         counts = engine.apply_maintenance_results(
-            {"merges": [{"keep_id": b, "discard_id": a}]}, issued=_issued(merge=[(a, b)]),
+            {"merges": [{"keep_id": b, "discard_id": a}]}, issued=_issued(engine, merge=[(a, b)]),
         )
 
         assert (counts["merges"], counts["errors"]) == (1, [])
@@ -880,7 +878,7 @@ class TestApplyMaintenanceResultsChecksRoles:
 
         counts = engine.apply_maintenance_results(
             {"consolidations": [{"node_ids": [a, b, c], "title": "Mixed", "content": "x"}]},
-            issued=_issued([a, b], [c, d]),
+            issued=_issued(engine, [a, b], [c, d]),
         )
 
         assert counts["consolidations"] == 0
@@ -895,7 +893,7 @@ class TestApplyMaintenanceResultsChecksRoles:
 
         counts = engine.apply_maintenance_results(
             {"consolidations": [{"node_ids": ids[:2], "title": "Part", "content": "x"}]},
-            issued=_issued(ids),
+            issued=_issued(engine, ids),
         )
 
         assert (counts["consolidations"], counts["errors"]) == (1, [])
@@ -905,7 +903,7 @@ class TestApplyMaintenanceResultsChecksRoles:
 
         counts = engine.apply_maintenance_results(
             {"edges": [{"node_a_id": a, "node_b_id": b, "edge_type": "contradicts"}]},
-            issued=_issued(conflict=[(a, b)]),
+            issued=_issued(engine, conflict=[(a, b)]),
         )
 
         assert (counts["edges"], counts["errors"]) == (1, [])
@@ -919,7 +917,7 @@ class TestApplyMaintenanceResultsChecksRoles:
                 {"node_a_id": a, "node_b_id": b, "edge_type": "none"},
                 {"node_a_id": c, "node_b_id": d, "edge_type": "supports"},
             ]},
-            issued=_issued(merge=[(a, b), (c, d)]),
+            issued=_issued(engine, merge=[(a, b), (c, d)]),
         )
 
         assert (counts["edges"], counts["skipped"]) == (0, 1)
@@ -939,7 +937,7 @@ class TestApplyMaintenanceResultsChecksMergedContent:
         before = _state(engine, *ids)
         counts = engine.apply_maintenance_results(
             {"merges": [{"keep_id": ids[0], "discard_id": ids[1], "merged_content": merged}]},
-            issued=_issued(merge=[tuple(ids)]),
+            issued=_issued(engine, merge=[tuple(ids)]),
         )
         return counts, ids, before
 
@@ -967,7 +965,7 @@ def test_maintenance_manager_checks_phase2_against_the_job_batches(engine):
     from ormah.background.maintenance_manager import MaintenanceManager
 
     a, b, stranger = _seed_similar_nodes(engine, 3)
-    engine.get_maintenance_batches = lambda: _issued(link=[(a, b)])
+    engine.get_maintenance_batches = lambda: _issued(engine, link=[(a, b)])
     manager = MaintenanceManager(engine)
 
     def wait_for(job_id: str, status: str) -> dict:

@@ -9,6 +9,7 @@ from ormah.models.node import (
     CreateNodeRequest,
     EdgeType,
     NodeType,
+    Tier,
     UpdateNodeRequest,
 )
 
@@ -901,3 +902,180 @@ def test_dropping_an_invalid_label_unlocks_the_space_it_had_locked(engine):
     assert engine.file_store.load(kept).space_locked is False
     row = engine.db.conn.execute("SELECT space_locked FROM nodes WHERE id = ?", (kept,)).fetchone()
     assert row["space_locked"] == 0
+
+
+# --- The caller names the keeper ---
+
+def _set_tier(engine, node_id, tier):
+    node = engine.file_store.load(node_id)
+    node.tier = tier
+    engine.builder.index_single(engine.file_store.save(node))
+
+
+def _dump(engine, node_id):
+    """The stored node without `updated`, which every mutation stamps."""
+    dump = engine.file_store.load(node_id).model_dump(mode="json")
+    del dump["updated"]
+    return dump
+
+
+def _merge_id(result):
+    return result.split("Merge ID: ")[1].strip()
+
+
+def test_phase2_merge_keeps_the_node_named_in_keep_id(engine):
+    """A outranks B by tier and by length, so the quality rule alone would keep A."""
+    id_a, _ = _create_node(engine, title="A", content="A long core memory about the export job.")
+    id_b, _ = _create_node(engine, title="B", content="Export job.")
+    _set_tier(engine, id_a, Tier.core)
+
+    counts = engine.apply_maintenance_results(
+        {"merges": [{"keep_id": id_b, "discard_id": id_a}]}
+    )
+
+    assert (counts["merges"], counts["errors"]) == (1, [])
+    assert engine.file_store.load(id_b).content == "Export job."
+    assert engine.file_store.load(id_a) is None
+
+
+def test_keep_first_never_removes_the_self_node(engine):
+    id_b, _ = _create_node(engine, title="B", content="A long memory about the user. " * 20)
+
+    engine.execute_merge(id_b, engine.user_node_id, keep_first=True)
+
+    assert engine.file_store.load(engine.user_node_id) is not None
+    assert engine.file_store.load(id_b) is None
+
+
+# --- Undo restores the keeper ---
+
+def _merge_with_content(engine):
+    """Keeper K links to R and to C; R brings a tag. Returns the ids and the dumps."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    other, _ = _create_node(engine, title="Other", content="An unrelated neighbour.")
+    for target in (gone, other):
+        engine.connect(ConnectRequest(source_id=keep, target_id=target, edge=EdgeType.supports))
+    engine.update_node(gone, UpdateNodeRequest(tags=["test", "from-removed"]))
+    before = _dump(engine, keep), _dump(engine, gone)
+    result = engine.execute_merge(
+        keep, gone, merged_content="Both texts, merged.", merged_title="Merged", keep_first=True
+    )
+    assert engine.file_store.load(keep).content == "Both texts, merged."
+    return keep, gone, other, before, _merge_id(result)
+
+
+def test_undo_restores_both_originals(engine):
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+
+    engine.undo_merge(merge_id)
+
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    row = engine.db.conn.execute(
+        "SELECT title, content FROM nodes WHERE id = ?", (keep,)
+    ).fetchone()
+    assert tuple(row) == ("Keeper", "The keeper's own text.")
+    targets = {
+        r["target_id"] for r in engine.db.conn.execute(
+            "SELECT target_id FROM edges WHERE source_id = ? AND edge_type = 'supports'", (keep,)
+        )
+    }
+    assert targets == {gone, other}
+
+
+def test_undo_refuses_when_the_keeper_was_edited_after_the_merge(engine):
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+    engine.update_node(keep, UpdateNodeRequest(content="A later edit."))
+    edited = engine.file_store.load(keep).model_dump(mode="json")
+
+    result = engine.undo_merge(merge_id)
+
+    assert "content" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep).model_dump(mode="json") == edited
+    assert engine.file_store.load(gone) is None
+    undone = engine.db.conn.execute(
+        "SELECT undone_at FROM merge_history WHERE id = ?", (merge_id,)
+    ).fetchone()[0]
+    assert undone is None
+
+
+def test_undo_keeps_what_the_keeper_gained_without_an_edit(engine):
+    """A background link, an access or a new score is not an edit of the memory."""
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+    late, _ = _create_node(engine, title="Late", content="A memory linked later.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=late, edge=EdgeType.related_to))
+    node = engine.file_store.load(keep)
+    node.access_count = 7
+    node.importance = 0.9
+    engine.file_store.save(node)
+
+    engine.undo_merge(merge_id)
+
+    restored = engine.file_store.load(keep)
+    assert restored.content == before[0]["content"]
+    assert (restored.access_count, restored.importance) == (7, 0.9)
+    assert {gone, other, late} <= {c.target for c in restored.connections}
+
+
+def test_undo_does_not_bring_back_a_connection_dropped_after_the_merge(engine):
+    keep, gone, other, _, merge_id = _merge_with_content(engine)
+    node = engine.file_store.load(keep)
+    node.connections = [c for c in node.connections if c.target != other]
+    engine.file_store.save(node)
+
+    engine.undo_merge(merge_id)
+
+    targets = {c.target for c in engine.file_store.load(keep).connections}
+    assert gone in targets and other not in targets
+
+
+def test_undo_waits_for_the_later_merge_that_removed_the_keeper(engine):
+    keep, gone, other, before, first = _merge_with_content(engine)
+    second = _merge_id(engine.execute_merge(other, keep, keep_first=True))
+
+    refused = engine.undo_merge(first)
+
+    assert second in refused and "Nothing was undone" in refused
+    assert engine.file_store.load(gone) is None
+
+    engine.undo_merge(second)
+    engine.undo_merge(first)
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+
+
+def test_merges_into_one_keeper_are_undone_latest_first(engine):
+    keep, gone, other, before, first = _merge_with_content(engine)
+    second = _merge_id(engine.execute_merge(keep, other, keep_first=True))
+
+    refused = engine.undo_merge(first)
+
+    assert second in refused and "Nothing was undone" in refused
+    assert engine.undo_merge(second).startswith("Undone merge")
+    assert engine.undo_merge(first).startswith("Undone merge")
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+
+
+def test_undo_restores_the_removed_node_when_the_keeper_was_deleted(engine):
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    engine.delete_node(keep)
+
+    engine.undo_merge(merge_id)
+
+    assert engine.file_store.load(keep) is None
+    assert _dump(engine, gone) == before[1]
+
+
+def test_undo_of_a_row_without_a_keeper_snapshot_restores_the_removed_node_only(engine):
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    engine.update_node(keep, UpdateNodeRequest(content="A later edit."))
+    with engine.db.transaction() as conn:
+        conn.execute(
+            "UPDATE merge_history SET kept_node_snapshot = NULL, kept_node_merged = NULL "
+            "WHERE id = ?", (merge_id,),
+        )
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge")
+    assert engine.file_store.load(keep).content == "A later edit."
+    assert _dump(engine, gone) == before[1]

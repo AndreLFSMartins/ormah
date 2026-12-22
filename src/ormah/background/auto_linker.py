@@ -175,14 +175,14 @@ def _llm_classify_link(settings, node_row, other_row) -> dict | None:
         return {"relationship": "error", "reason": "invalid LLM output"}
 
 
-def _node_dict(row, content_limit: int = 400) -> dict:
+def _node_dict(row) -> dict:
     """Convert a DB row to a plain node dict for candidate lists."""
     return {
         "id": row["id"],
         "title": row["title"] or "",
         "type": row["type"] or "",
         "space": row["space"] or "",
-        "content": (row["content"] or "")[:content_limit],
+        "content": row["content"] or "",
     }
 
 
