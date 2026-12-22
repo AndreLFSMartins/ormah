@@ -38,9 +38,9 @@ GOOD: "Decided to use JWT tokens over session cookies for the API because the cl
 
 1. **Decisions with reasoning** (type: "decision") — The most valuable memory type. What was chosen, what was rejected, and WHY. The reasoning prevents re-litigating the same decision in future sessions. Always name the alternatives.
 
-2. **User corrections and "no" moments** (type: "preference" or "decision") — When the user pushed back, said "no", or corrected the AI. These reveal unstated preferences. Set about_self=true.
+2. **User corrections and "no" moments** (type: "preference" or "decision") — When the user pushed back, said "no", or corrected the AI. These reveal unstated preferences.
 
-3. **Preferences and opinions** (type: "preference") — Must be specific. "Prefers map/filter over for loops, avoids classes unless modeling state" not "prefers functional style". Set about_self=true — this marks the memory as user-related for recall and whisper.
+3. **Preferences and opinions** (type: "preference") — Must be specific. "Prefers map/filter over for loops, avoids classes unless modeling state" not "prefers functional style".
 
 4. **Architecture and design patterns** (type: "fact" or "concept") — HOW the system works, not just what it does. Include the constraints that shaped the design. Name specific files, modules, patterns.
 
@@ -50,7 +50,7 @@ GOOD: "Decided to use JWT tokens over session cookies for the API because the cl
 
 7. **Surprising findings** (type: "observation") — Bugs with non-obvious causes, unexpected library behavior, performance discoveries. These are high-value because they prevent repeat mistakes.
 
-8. **Personal identity facts** (type: "person" or "fact") — Name, role, email, location, team. Set about_self=true — person nodes get promoted to core tier.
+8. **Personal identity facts** (type: "person" or "fact") — Name, role, email, location, team.
 
 ## What NOT to extract
 
@@ -82,7 +82,7 @@ For each memory:
 - "type": One of: fact, decision, preference, event, person, project, concept, procedure, goal, observation. Choose carefully — type affects how the memory is weighted, stored, and retrieved.
 - "title": 5-12 words. Must be specific enough to distinguish this memory from related ones. The title is heavily weighted in search — make it count. BAD: "Database choice". GOOD: "Chose SQLite over Postgres for local-first single-user index".
 - "tags": 2-5 tags. Include the project name if mentioned, technology names, and domain terms. Tags are indexed for search.
-- "about_self": true if about the user's identity, preferences, or personal information. This triggers special handling: person types get promoted to core memory; user-related memories are marked for recall and whisper.
+- "about_self": true only when "type" is "person" or "preference" and the memory is about the user: who they are, or what they prefer. False for every other type, even when the user said it or did it. This triggers special handling: person types get promoted to core memory; user-related memories are marked for recall and whisper.
 - "confidence": 0.0-1.0. Use 1.0 for explicit statements by the user. Use 0.7-0.9 for clear but unstated implications. Use 0.4-0.6 for inferences you're less sure about. Low confidence memories are penalized in search ranking, so be honest.
 - "provenance": "material" or "product" — see the Provenance rule above. This is required.
 
