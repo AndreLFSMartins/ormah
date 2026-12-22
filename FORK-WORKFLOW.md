@@ -110,7 +110,7 @@ the names as they are.
 
 **Islands are created by `/wt-start`, never by hand.** It fetches `upstream`, cuts the branch from
 the Base you name, **hydrates the gitignored agent docs** (`CLAUDE.md`, `AGENTS.md`,
-`INSTRUCTIONS.md`, `.council/` memory) that a fresh worktree is otherwise born without, and opens a
+`.council/` memory) that a fresh worktree is otherwise born without, and opens a
 VSCode window of its own. Run it from the `Tools/ormah` window:
 
 ```bash
