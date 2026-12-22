@@ -106,6 +106,10 @@ the names as they are.
    - A fix that started fork-only and later turns out to be upstream-worthy: new island,
      cherry-pick, clean the text **before the first push**.
 
+7. **Local `main` is a symref to `local-main`.** Never move it (`git branch -f main`,
+   `git update-ref refs/heads/main`): the command moves `local-main`, the branch the Beta
+   serves. For upstream's state, use `upstream/main`.
+
 ## Recipe A — contribute a change upstream
 
 **Islands are created by `/wt-start`, never by hand.** It fetches `upstream`, cuts the branch from
