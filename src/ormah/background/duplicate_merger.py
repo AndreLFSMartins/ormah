@@ -118,6 +118,19 @@ def _composite_score(embedding_sim: float, title_sim: float, token_sim: float) -
     return _W_EMBEDDING * embedding_sim + _W_TITLE * title_sim + _W_TOKEN * token_sim
 
 
+def _is_valid_verdict(result) -> bool:
+    """True when *result* has the shape the prompt asks for.
+
+    A merge deletes a node, so approving one takes a literal ``true`` and every text field.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
+        return False
+    if not result["is_duplicate"]:
+        return True
+    texts = (result.get(key) for key in ("merged_title", "merged_content", "reason"))
+    return all(isinstance(text, str) and text.strip() for text in texts)
+
+
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
     """Ask LLM whether two nodes are duplicates and get merged content.
 
@@ -141,10 +154,11 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
 
     try:
         result = json.loads(extract_json(raw))
-        if "is_duplicate" not in result:
+        if not _is_valid_verdict(result):
+            logger.warning("LLM returned an invalid duplicate verdict; pair left for the next run")
             return None
         return result
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         logger.warning("LLM returned invalid JSON for duplicate check")
         return None
 
@@ -425,11 +439,12 @@ def run_duplicate_detection(engine, epoch: int) -> dict | None:
             )
             for pair, llm_result in zip(window, verdicts):
                 pairs_attempted += 1
-                if llm_result is None:          # LLM unavailable for this pair — skip
+                # LLM unavailable, or a batched verdict in the wrong shape — the next run retries
+                if not _is_valid_verdict(llm_result):
                     failed_seed_seqs.add(pair["seed_seq"])
                     continue
                 pairs_evaluated += 1
-                if not llm_result.get("is_duplicate"):
+                if not llm_result["is_duplicate"]:
                     logger.debug("LLM rejected duplicate for %s / %s: %s",
                                  pair["node"]["id"][:8], pair["other"]["id"][:8],
                                  llm_result.get("reason", ""))
@@ -477,8 +492,8 @@ def run_duplicate_detection(engine, epoch: int) -> dict | None:
                     try:
                         result = engine.execute_merge(
                             pair["node"]["id"], pair["other"]["id"],
-                            merged_content=llm_result.get("merged_content"),
-                            merged_title=llm_result.get("merged_title"))
+                            merged_content=llm_result["merged_content"],
+                            merged_title=llm_result["merged_title"])
                     except Exception as e:
                         failure = str(e)
                     else:
