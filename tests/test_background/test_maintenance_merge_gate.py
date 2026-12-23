@@ -355,6 +355,30 @@ class TestRefusedMergeKeepsNoVerdict:
         assert counts["edges"] == (edge_type != "none")
         assert self._offered(engine, a, b)
 
+    @pytest.mark.parametrize("unreadable", [False, True])
+    def test_a_source_without_a_readable_file_is_refused_and_leaves_no_verdict(
+        self, engine, three, unreadable
+    ):
+        """The index still holds the source, so its id resolves."""
+        a, b, _ = three
+        issued = _issued(engine, (a, b))
+        path = engine.file_store._locate(b)
+        if unreadable:
+            path.write_text("---\nid: [unclosed\n---\nbody")
+        else:
+            path.unlink()
+
+        counts = engine.apply_maintenance_results(
+            {"edges": [{"node_a_id": a, "node_b_id": b, "edge_type": "none"}],
+             "merges": [{"keep_id": a, "discard_id": b, "merged_content": GOOD_CONTENT}]},
+            issued=issued,
+        )
+
+        assert (counts["merges"], counts["refused_merges"]) == (0, 1)
+        assert b in counts["errors"][0]["reason"]
+        checked = engine.db.conn.execute("SELECT COUNT(*) FROM auto_link_checked").fetchone()[0]
+        assert checked == 0
+
     def test_a_verdict_from_an_earlier_run_stays(self, engine, three):
         a, b, _ = three
         engine.apply_maintenance_results(

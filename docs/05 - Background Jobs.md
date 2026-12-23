@@ -86,14 +86,17 @@ Instead it:
 
 1. chooses a keeper node, or keeps the one the maintenance agent named
 2. snapshots both nodes for undo
-3. optionally overwrites the keeper's title/content with merged content
-4. remaps edges from removed -> kept
-5. soft-deletes the removed markdown node
-6. records merge history
+3. gives the keeper the higher tier of the two; when that raises it, also the later usage clock of the two (`last_accessed`, `last_review`, `stability`), so the next decay run does not archive it again
+4. optionally overwrites the keeper's title/content with merged content
+5. remaps edges from removed -> kept
+6. soft-deletes the removed markdown node
+7. records merge history
 
 In other words, duplicate merging keeps one existing node, updates it if needed, and removes the other; it does not create a separate canonical merged node.
 
-`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access or a score that the keeper gained since is not an edit; undo keeps it. An undo that failed midway can be repeated.
+`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access, a score, a tier (with its archive date) or a space that the keeper got since is not an edit; undo keeps it. A tier that did not change since returns to the one before the merge. Undo also refuses when the merge released a locked space and the keeper got a new space since.
+
+An undo that failed midway can be repeated. The repeat refuses when the removed node, which the failed attempt restored, was edited since.
 
 ## Consolidator
 

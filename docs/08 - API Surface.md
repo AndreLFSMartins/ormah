@@ -130,7 +130,7 @@ shorter than the shorter source, when a source was not shown in full, or when it
 content, type or space changed after Phase 1. A refused merge counts in `refused_merges`
 and leaves no verdict, not even from an edge of the same submission, so the pair comes
 back in a later run. An applied merge keeps the
-node named in `keep_id`. An exception while applying an item is listed the
+node named in `keep_id`, with the higher tier of the two. An exception while applying an item is listed the
 same way. The rest of the submission still applies.
 
 Missing/wrong/expired receipts and duplicate submissions return HTTP 409; a lost

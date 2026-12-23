@@ -75,11 +75,24 @@ SELF_LABEL_TYPES = frozenset({NodeType.person, NodeType.preference})
 # Higher factor = tighter structural link = more activation propagated.
 _EMBEDDING_SCHEMA_VERSION = 2
 
-# Written by reads and background scoring; a merge touches only `updated`. A change here
-# after a merge is not an edit of the kept node, and undo_merge keeps the current value.
+# A merge can raise these two groups on the kept node. Each is one value: a working node has
+# no archive date, and a stability means nothing without the dates it counts from.
+_TIER_FIELDS = ("tier", "archived_at")
+_USAGE_CLOCK_FIELDS = ("last_accessed", "stability", "last_review")
+
+# Reads, background scoring, decay, promotion and auto-clustering write these. A change here
+# after a merge is not an edit, and undo_merge keeps the current value.
 _KEPT_ACROSS_UNDO = (
-    "updated", "last_accessed", "access_count", "importance", "stability", "last_review",
+    "updated", "access_count", "importance", "space", *_TIER_FIELDS, *_USAGE_CLOCK_FIELDS,
 )
+
+
+def _edited_fields(reference: dict, current: dict) -> list[str]:
+    """Fields where the node dump *current* differs from *reference* by an edit."""
+    # Links change without an edit too: the auto-linker adds them.
+    ignored = {*_KEPT_ACROSS_UNDO, "connections", "deleted_at"}
+    return sorted(f for f in current if f not in ignored and current[f] != reference.get(f))
+
 
 # Issue #220: the only feedback sources that count as confirmed use. Fail-closed —
 # anything not listed here, and every negative signal, does not reinforce.
@@ -2546,7 +2559,8 @@ class MemoryEngine:
         """Merge two nodes, keeping the better one. Returns confirmation text.
 
         ``keep_first`` keeps *node_id_a* instead of the better one: the caller already
-        chose. The self node is kept in every case.
+        chose. The self node is kept in every case. The kept node gets the higher tier of
+        the two, so a memory in use does not leave the whisper through the merge.
 
         When *merged_content* or *merged_title* are provided (typically from an
         LLM-based merge), the kept node's content/title are overwritten so that
@@ -2579,6 +2593,19 @@ class MemoryEngine:
 
         # undo_merge restores the keeper from this, so it precedes every change below.
         kept_snapshot = kept.model_dump(mode="json")
+
+        if self.tier_manager.promote(kept, removed.tier):
+            kept.archived_at = None
+            # Decay reads this clock: on its own stale one, the next run would archive the
+            # kept node again. The later value of each, so no clock moves backwards.
+            kept.last_accessed = max(kept.last_accessed, removed.last_accessed)
+            kept.last_review = max(
+                filter(None, (kept.last_review, removed.last_review)), default=None
+            )
+            # Decay reads a stability of 0 as the initial one.
+            kept.stability = max(
+                kept.stability, removed.stability or self.settings.fsrs_initial_stability
+            )
 
         # Apply LLM-generated merged content if provided
         if merged_content is not None:
@@ -2918,8 +2945,10 @@ class MemoryEngine:
         the full merge IDs to retry with.
 
         Both nodes return to their state before the merge. If the kept node was edited
-        since, nothing is undone. An attempt that failed midway can be repeated. A row
-        without a snapshot of the kept node restores the removed node only.
+        since, nothing is undone. A later change of its tier or space is not an edit: it
+        stays. An attempt that failed midway can be repeated, unless the removed node that
+        it restored was edited since. A row without a snapshot of the kept node restores
+        the removed node only.
         """
         merge_id = merge_id.strip() if isinstance(merge_id, str) else ""
         row = self.db.conn.execute(
@@ -2948,13 +2977,15 @@ class MemoryEngine:
         if row["undone_at"] is not None:
             return f"Merge {row['id']} was already undone at {row['undone_at']}."
 
-        kept_node, problem = self._keeper_before_merge(row)
+        try:
+            kept_node, problem = self._keeper_before_merge(row)
+            if problem is None:
+                node, problem = self._removed_before_merge(row)
+        except UnresolvedNodeReference as exc:
+            problem = str(exc)  # an unreadable file can hold an edit
         if problem is not None:
             return f"Merge {row['id']} was not undone: {problem} Nothing was undone."
 
-        # Reconstruct removed node from snapshot
-        snapshot = json.loads(row["removed_node_snapshot"])
-        node = MemoryNode.model_validate(snapshot)
         # Restoration is a new mutation event: stamping `updated` lets the live
         # node outrank the tombstone left in deleted/ during sync merges.
         node.deleted_at = None
@@ -3052,16 +3083,32 @@ class MemoryEngine:
         before = json.loads(row["kept_node_snapshot"])
         merged = json.loads(row["kept_node_merged"])
         current = current_node.model_dump(mode="json")
-        compared = [f for f in current if f not in _KEPT_ACROSS_UNDO and f != "connections"]
-        edited = sorted(f for f in compared if current[f] != merged.get(f))
+        edited = _edited_fields(merged, current)
         # An undo that failed midway left the keeper restored and the removed node live.
         # Both are required: original values alone can be a person's edit.
-        interrupted = (
-            all(current[f] == before.get(f) for f in compared)
-            and self.file_store.resolve(row["removed_node_id"]) is not None
-        )
-        if edited and not interrupted:
+        if edited and (
+            _edited_fields(before, current)
+            or self.file_store.resolve(row["removed_node_id"]) is None
+        ):
             return None, f"the kept node {kept_id} changed after the merge ({', '.join(edited)})."
+        if (
+            before["space_locked"] and not merged["space_locked"]
+            and current["space"] != merged["space"]
+        ):
+            return None, (
+                f"the merge released the locked space of the kept node {kept_id}, "
+                "and it got a new space since."
+            )
+        if edited:
+            return current_node, None  # the failed attempt restored it: its live values stay
+
+        live = {f: current[f] for f in _KEPT_ACROSS_UNDO}
+        # What the merge raised goes back unless it changed since. The clock goes back only
+        # with the tier: a tier that stays would decay on the clock from before the merge.
+        for fields in (_TIER_FIELDS, _USAGE_CLOCK_FIELDS):
+            if any(current[f] != merged[f] for f in fields):
+                break
+            live.update({f: before[f] for f in fields})
 
         # Links change without an edit (the auto-linker adds them): carry those changes over.
         dropped = [c for c in merged["connections"] if c not in current["connections"]]
@@ -3071,9 +3118,26 @@ class MemoryEngine:
         ]
         return MemoryNode.model_validate({
             **before,
-            **{f: current[f] for f in _KEPT_ACROSS_UNDO},
+            **live,
             "connections": [c for c in before["connections"] if c not in dropped] + gained,
         }), None
+
+    def _removed_before_merge(self, row) -> tuple[MemoryNode | None, str | None]:
+        """The removed node as *row*'s merge found it, or why undo must not restore it."""
+        node = MemoryNode.model_validate_json(row["removed_node_snapshot"])
+        live = self.file_store.resolve(node.id)
+        if live is None:
+            return node, None
+        # A failed attempt already restored it, so only what changed since is at stake. The
+        # snapshot takes the same round trip through the file, which can normalize a field.
+        restored = parse_node(serialize_node(node)).model_dump(mode="json")
+        edited = _edited_fields(restored, live.model_dump(mode="json"))
+        if edited:
+            return None, (
+                f"an earlier attempt restored the removed node {node.id}, "
+                f"and it changed since ({', '.join(edited)})."
+            )
+        return live, None
 
     def list_merges(self, limit: int = 20) -> list[dict]:
         """List recent merge history."""
@@ -3459,7 +3523,13 @@ class MemoryEngine:
             shown = (issued.get("nodes") or {}).get(node_id)
             if shown is None or not shown["complete"]:
                 return f"{node_id} was not shown in full in Phase 1"
-            current = evidence_node(self.file_store.resolve(node_id).model_dump(mode="json"))
+            try:
+                node = self.file_store.resolve(node_id)
+            except UnresolvedNodeReference as exc:
+                return f"{node_id} cannot be read: {exc}"
+            if node is None:
+                return f"{node_id} has no file"
+            current = evidence_node(node.model_dump(mode="json"))
             changed = [f for f, value in current.items() if value != shown[f]]
             if changed:
                 return f"{node_id} changed after Phase 1 ({', '.join(changed)})"
