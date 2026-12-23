@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 
 from ormah.background.memory_lock import RestoredUnderfoot, restore_aware_job
@@ -121,14 +122,37 @@ def _composite_score(embedding_sim: float, title_sim: float, token_sim: float) -
 def _is_valid_verdict(result) -> bool:
     """True when *result* has the shape the prompt asks for.
 
-    A merge deletes a node, so approving one takes a literal ``true`` and every text field.
+    A merge deletes a node, so approving one takes a literal ``true``, every text field and no
+    other key: an extra one may carry a second, contradictory answer. ``pair_id`` is the one
+    exception, because the batched prompt asks for it.
     """
     if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
         return False
     if not result["is_duplicate"]:
         return True
-    texts = (result.get(key) for key in ("merged_title", "merged_content", "reason"))
-    return all(isinstance(text, str) and text.strip() for text in texts)
+    text_keys = {"merged_title", "merged_content", "reason"}
+    if result.keys() - {"pair_id"} != {"is_duplicate", *text_keys}:
+        return False
+    return all(isinstance(result[key], str) and result[key].strip() for key in text_keys)
+
+
+def _reject_repeated_keys(pairs: list[tuple]) -> dict:
+    """``object_pairs_hook`` for ``json.loads``, which otherwise keeps only the last value."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated key in the verdict")
+    return result
+
+
+def _has_json_line(text: str) -> bool:
+    """True when a line of *text*, code fences aside, is a JSON value such as ``false``."""
+    for line in re.sub(r"```(?:json)?", "\n", text, flags=re.IGNORECASE).splitlines():
+        try:
+            json.loads(line)
+            return True
+        except json.JSONDecodeError:
+            continue
+    return False
 
 
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
@@ -153,13 +177,20 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
         return None
 
     try:
-        result = json.loads(extract_json(raw))
+        verdict_json = extract_json(raw)
+        # extract_json returns the first JSON it finds; a bracket left over means more JSON or a cut reply.
+        rest = raw.replace(verdict_json, "\n", 1)
+        if any(char in "{}[]" for char in rest):
+            raise ValueError("bracket outside the verdict")
+        if _has_json_line(rest):
+            raise ValueError("second JSON value outside the verdict")
+        result = json.loads(verdict_json, object_pairs_hook=_reject_repeated_keys)
         if not _is_valid_verdict(result):
             logger.warning("LLM returned an invalid duplicate verdict; pair left for the next run")
             return None
         return result
-    except json.JSONDecodeError:
-        logger.warning("LLM returned invalid JSON for duplicate check")
+    except ValueError as e:  # includes json.JSONDecodeError
+        logger.warning("LLM returned an unusable reply for duplicate check: %s", e)
         return None
 
 
