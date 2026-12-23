@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 import time
 
 from ormah.background.memory_lock import RestoredUnderfoot, restore_aware_job
@@ -136,32 +134,13 @@ def _is_valid_verdict(result) -> bool:
     return all(isinstance(result[key], str) and result[key].strip() for key in text_keys)
 
 
-def _reject_repeated_keys(pairs: list[tuple]) -> dict:
-    """``object_pairs_hook`` for ``json.loads``, which otherwise keeps only the last value."""
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("repeated key in the verdict")
-    return result
-
-
-def _has_json_line(text: str) -> bool:
-    """True when a line of *text*, code fences aside, is a JSON value such as ``false``."""
-    for line in re.sub(r"```(?:json)?", "\n", text, flags=re.IGNORECASE).splitlines():
-        try:
-            json.loads(line)
-            return True
-        except json.JSONDecodeError:
-            continue
-    return False
-
-
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
     """Ask LLM whether two nodes are duplicates and get merged content.
 
     Returns parsed dict with keys is_duplicate, merged_title, merged_content,
     reason — or None if the LLM is unavailable or returns invalid output.
     """
-    from ormah.background.llm_client import extract_json, llm_generate
+    from ormah.background.llm_client import llm_generate, parse_single_json
 
     prompt = _LLM_DUPLICATE_PROMPT.format(
         title_a=node_row["title"] or "(untitled)",
@@ -177,14 +156,7 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
         return None
 
     try:
-        verdict_json = extract_json(raw)
-        # extract_json returns the first JSON it finds; a bracket left over means more JSON or a cut reply.
-        rest = raw.replace(verdict_json, "\n", 1)
-        if any(char in "{}[]" for char in rest):
-            raise ValueError("bracket outside the verdict")
-        if _has_json_line(rest):
-            raise ValueError("second JSON value outside the verdict")
-        result = json.loads(verdict_json, object_pairs_hook=_reject_repeated_keys)
+        result = parse_single_json(raw)
         if not _is_valid_verdict(result):
             logger.warning("LLM returned an invalid duplicate verdict; pair left for the next run")
             return None

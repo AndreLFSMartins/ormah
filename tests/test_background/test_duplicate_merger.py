@@ -1068,6 +1068,33 @@ def test_batched_invalid_verdict_does_not_merge_and_parks_the_watermark(engine, 
         assert run_duplicate_detection(engine)["merged"] >= 1
 
 
+def test_contradictory_batch_reply_does_not_merge_and_parks_the_watermark(engine):
+    from ormah.background.duplicate_merger import run_duplicate_detection
+    from ormah.background.watermark import DUPLICATE_WATERMARK_KEY, get_watermark
+
+    seeds = [_make_fact(engine, "ormah storage", "ormah stores memories in sqlite with fts5")
+             for _ in range(3)]
+    engine.settings.llm_provider = "ollama"
+    engine.settings.maintenance_pairs_per_call = 3
+    engine.settings.auto_merge_threshold = 0.0
+    _reset_adapter()
+
+    def approve_then_reject(settings, prompt, json_mode=True, **kw):
+        ids = range(prompt.count("### Pair "))
+        approvals = json.dumps({"verdicts": [{"pair_id": i, **_VALID_VERDICT} for i in ids]})
+        rejections = json.dumps({"verdicts": [{"pair_id": i, "is_duplicate": False} for i in ids]})
+        return f"{approvals} {rejections}"
+
+    with (patch("ormah.background.llm.pair_batch.llm_generate", side_effect=approve_then_reject) as batch,
+          patch(_LLM_PATCH, return_value=None)):
+        stats = run_duplicate_detection(engine)
+
+    assert batch.called
+    assert stats["merged"] == 0
+    assert all(engine.file_store.load(node_id) is not None for node_id, _ in seeds)
+    assert get_watermark(engine.db.conn, DUPLICATE_WATERMARK_KEY) < seeds[0][1]
+
+
 _YES = json.dumps(_VALID_VERDICT)
 _NO = json.dumps({"is_duplicate": False})
 

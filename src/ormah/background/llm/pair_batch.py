@@ -7,11 +7,10 @@ At K>1, an LLM-unavailable chunk aborts the remaining chunks (outage guard).
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Callable
 
-from ormah.background.llm_client import extract_json, llm_generate
+from ormah.background.llm_client import llm_generate, parse_single_json
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +64,13 @@ def _diagnostic_pair_id(pair_id: Any) -> Any:
 def parse_batch_verdicts(
     raw: str, valid_ids: set[int]
 ) -> dict[int, dict] | _ZeroUsable | None:
-    """Verdicts keyed by pair_id, or a sentinel when no ID is usable."""
+    """Verdicts keyed by pair_id, or a sentinel when no ID is usable.
+
+    None = unparseable, which includes a reply that holds more than one answer (#76).
+    """
     try:
-        data = json.loads(extract_json(raw))
-    except (json.JSONDecodeError, TypeError, ValueError):
+        data = parse_single_json(raw)
+    except (TypeError, ValueError):
         return None
     verdicts = data.get("verdicts") if isinstance(data, dict) else None
     if not isinstance(verdicts, list):

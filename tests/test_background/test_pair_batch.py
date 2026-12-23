@@ -1,6 +1,8 @@
 """Issue #87: pair batching — settings, timeout hint, batch module."""
 import json
 
+import pytest
+
 from ormah.background.llm import pair_batch
 from ormah.config import Settings
 
@@ -458,3 +460,38 @@ def test_llm_unavailable_aborts_remaining_chunks(tmp_path, monkeypatch):
                                  judge_single=lambda p: {"single": True})
     assert out == [None, None, None, None]
     assert calls["n"] == 1                        # chunk 1 fails -> chunk 2 never attempted
+
+
+# --- ambiguous replies (#76) ---
+
+def _payload(is_duplicate):
+    return json.dumps({"verdicts": [
+        {"pair_id": i, "is_duplicate": is_duplicate} for i in range(2)]})
+
+
+_YES, _NO = _payload(True), _payload(False)
+AMBIGUOUS_REPLIES = {
+    "repeated-verdict-key": _YES.replace(
+        '"is_duplicate": true', '"is_duplicate": false, "is_duplicate": true'),
+    "repeated-verdicts": _NO[:-1] + ", " + _YES[1:],
+    "truncated-array": f"[{_YES}",
+    "two-payloads": f"{_YES} {_NO}",
+    "truncated-outer-object": f'{{"result": {_YES}',
+    "two-fences": f"```json\n{_YES}\n```\n```json\n{_NO}\n```",
+    "scalar-after-payload": f"{_YES}\nfalse",
+}
+
+
+@pytest.mark.parametrize("raw", AMBIGUOUS_REPLIES.values(), ids=AMBIGUOUS_REPLIES.keys())
+def test_ambiguous_reply_is_unparseable(raw):
+    assert pair_batch.parse_batch_verdicts(raw, {0, 1}) is None
+
+
+@pytest.mark.parametrize(
+    "template", ["%s", "```json\n%s\n```", "Here are my verdicts:\n%s\nDone."],
+    ids=["bare", "fenced", "prose-wrapped"])
+def test_single_payload_returns_every_verdict(template):
+    """Brackets inside a verdict's own text do not count as outside the payload."""
+    verdicts = [{"pair_id": i, "reason": "uses [lists] and {dicts}"} for i in range(2)]
+    out = pair_batch.parse_batch_verdicts(template % json.dumps({"verdicts": verdicts}), {0, 1})
+    assert out == {0: verdicts[0], 1: verdicts[1]}
