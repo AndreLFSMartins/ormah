@@ -156,6 +156,7 @@ Available routes:
 - `GET /admin/health`
 - `GET /admin/stats`
 - `POST /admin/rebuild`
+- `POST /admin/repair-merged-connections` (a dry run unless `?dry_run=false`; see [Background Jobs](05%20-%20Background%20Jobs.md#repair-of-connections-lost-by-old-merges))
 - `GET /admin/tasks`
 - `POST /admin/tasks/{task_id}/run`
 - `POST /admin/tasks/run-all`
