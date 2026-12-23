@@ -2571,6 +2571,8 @@ class MemoryEngine:
         one memory raises `UnresolvedNodeReference`; two that name the same memory raise
         `ValueError`. Either way nothing is merged. An absent memory still returns
         "Node X not found.".
+
+        An error before the merge is recorded puts the kept node back and propagates.
         """
         loaded: list[MemoryNode] = []
         for reference in (node_id_a, node_id_b):
@@ -2693,14 +2695,19 @@ class MemoryEngine:
         # NOTE: index_single calls _remove_node internally which wipes edges,
         # so we must remap edges and restore incoming edges AFTER this step.
         kept.touch_updated()
-        path = self.file_store.save(kept)
-        self.builder.index_single(path)
-        self._index_embedding(kept)
         # undo_merge compares this with a parsed file, and the round trip can normalize a
         # field. Never read the file for it: an edit made since the save would pass as ours.
         kept_merged = parse_node(serialize_node(kept)).model_dump(mode="json")
+        with self._keeper_restored_on_error(kept_snapshot, kept_merged):
+            path = self.file_store.save(kept)
+            self.builder.index_single(path)
+            self._index_embedding(kept)
 
-        with self.db.transaction() as conn:
+        # The restore is the outer one: it runs after the rollback.
+        with (
+            self._keeper_restored_on_error(kept_snapshot, kept_merged),
+            self.db.transaction() as conn,
+        ):
             # Delete removed node from index
             self.builder._remove_node(removed.id)
             if drop_kept_label:
@@ -2941,6 +2948,27 @@ class MemoryEngine:
             f"removed \"{removed_title}\" ({removed.id}). "
             f"Merge ID: {merge_id}"
         )
+
+    @contextmanager
+    def _keeper_restored_on_error(self, before: dict, merged: dict):
+        """Put the kept node back as *before* when a merge fails with no history row to undo.
+
+        Only a file that still equals *merged* is replaced: any other content is the
+        original, never overwritten, or an edit made since the save.
+        """
+        try:
+            yield
+        except BaseException:
+            try:
+                current = self.file_store.resolve(before["id"])
+                if current is not None and current.model_dump(mode="json") == merged:
+                    node = MemoryNode.model_validate(before)
+                    node.touch_updated()  # must outrank a copy of the merged file in a sync
+                    self.builder.index_single(self.file_store.save(node))
+                    self._index_embedding(node)
+            except Exception:
+                logger.exception("Could not restore the kept node %s", before["id"])
+            raise
 
     @_serialized_memory_operation
     def undo_merge(self, merge_id: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -1593,3 +1594,131 @@ def test_a_retry_waits_for_the_later_merge_that_used_the_restored_node(
     assert _dump(engine, gone) == before[1]
     if keeper_snapshot:
         assert _dump(engine, keep) == before[0]
+
+
+# --- A merge that fails before its history row ---
+
+def _keeper_in_index(engine, keep):
+    """The row, tags, vector and outgoing edges of the keeper."""
+    conn = engine.db.conn
+    return [
+        [tuple(r) for r in conn.execute(sql, (keep,))]
+        for sql in (
+            "SELECT title, content, tier, space, superseded_by FROM nodes WHERE id = ?",
+            "SELECT tag FROM node_tags WHERE node_id = ? ORDER BY tag",
+            "SELECT embedding FROM node_vectors WHERE id = ?",
+            "SELECT target_id, edge_type, weight FROM edges WHERE source_id = ? ORDER BY target_id",
+        )
+    ]
+
+
+def _raise_merge_error(*_):
+    raise OSError("merge step failed")
+
+
+@pytest.mark.parametrize("step", ["index_single", "embedding", "transaction", "history_row"])
+def test_a_merge_that_fails_before_its_history_row_leaves_both_originals(
+    engine, monkeypatch, step
+):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=gone, edge=EdgeType.supports))
+    engine.update_node(gone, UpdateNodeRequest(tags=["test", "from-removed"]))
+    before = _dump(engine, keep), _dump(engine, gone)
+    indexed = _keeper_in_index(engine, keep)
+    assert all(indexed)
+
+    def merge():
+        return engine.execute_merge(
+            keep, gone, merged_content="Both texts, merged.", merged_title="Merged",
+            keep_first=True,
+        )
+
+    index_embedding = engine._index_embedding
+
+    def fail_on_the_merged_text(node):
+        if node.title == "Merged":
+            _raise_merge_error()
+        index_embedding(node)
+
+    with monkeypatch.context() as patch:
+        if step == "index_single":
+            patch.setattr(engine.builder, "index_single", _raise_merge_error)
+        elif step == "embedding":
+            patch.setattr(engine, "_index_embedding", fail_on_the_merged_text)
+        elif step == "transaction":
+            patch.setattr(engine.builder, "_remove_node", _raise_merge_error)
+        else:
+            engine.db.conn.execute(
+                "CREATE TRIGGER fail_history BEFORE INSERT ON merge_history "
+                "BEGIN SELECT RAISE(ABORT, 'merge step failed'); END"
+            )
+        with pytest.raises((OSError, sqlite3.IntegrityError), match="merge step failed"):
+            merge()
+    engine.db.conn.execute("DROP TRIGGER IF EXISTS fail_history")
+
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    assert _keeper_in_index(engine, keep) == indexed
+    assert engine.list_merges() == []
+
+    _assert_undone(engine, _merge_id(merge()), keep, gone, before)
+
+
+def test_the_keeper_restored_after_a_failed_merge_is_newer_than_the_merged_file(
+    engine, monkeypatch
+):
+    """Sync keeps the later `updated`: a copy of the merged file must not win."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    merged = []
+
+    def fail_after_save(path):
+        merged.append(parse_node(path.read_text()))
+        raise OSError("merge step failed")
+
+    monkeypatch.setattr(engine.builder, "index_single", fail_after_save)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    restored = engine.file_store.load(keep)
+    assert merged[0].content == "Merged."
+    assert restored.content == "The keeper's own text."
+    assert restored.updated > merged[0].updated
+
+
+def test_a_failed_merge_leaves_an_edit_made_to_the_keeper_since_its_save(engine, monkeypatch):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+
+    def edit_then_fail(node):
+        edited = engine.file_store.load(node.id)
+        edited.content += " An external edit."
+        engine.file_store.save(edited)
+        raise OSError("merge step failed")
+
+    monkeypatch.setattr(engine, "_index_embedding", edit_then_fail)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    assert engine.file_store.load(keep).content == "Merged. An external edit."
+    assert engine.file_store.load(gone) is not None
+
+
+def test_a_failed_restore_of_the_keeper_does_not_hide_the_merge_error(
+    engine, monkeypatch, caplog
+):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    save = engine.file_store.save
+
+    def save_only_the_merged(node):
+        if node.content != "Merged.":
+            raise OSError("restore failed")
+        return save(node)
+
+    monkeypatch.setattr(engine.file_store, "save", save_only_the_merged)
+    monkeypatch.setattr(engine.builder, "index_single", _raise_merge_error)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    assert f"Could not restore the kept node {keep}" in caplog.text
