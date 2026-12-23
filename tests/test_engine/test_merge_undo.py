@@ -12,6 +12,7 @@ from ormah.models.node import (
     Tier,
     UpdateNodeRequest,
 )
+from ormah.store.markdown import parse_node
 
 
 def _create_node(engine, title="Test", content="Test content", node_type=NodeType.fact, **kwargs):
@@ -997,6 +998,97 @@ def test_undo_refuses_when_the_keeper_was_edited_after_the_merge(engine):
         "SELECT undone_at FROM merge_history WHERE id = ?", (merge_id,)
     ).fetchone()[0]
     assert undone is None
+
+
+def test_undo_refuses_when_the_keeper_was_edited_while_the_merge_embedded_it(engine, monkeypatch):
+    """The editor writes the file after the merge saved it and before the history row."""
+    index_embedding = engine._index_embedding
+
+    def edit_then_embed(node):
+        if node.content == "Both texts, merged.":
+            edited = engine.file_store.load(node.id)
+            edited.title = "An external edit"
+            engine.file_store.save(edited)
+        index_embedding(node)
+
+    monkeypatch.setattr(engine, "_index_embedding", edit_then_embed)
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(title)" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep).title == "An external edit"
+    assert engine.file_store.load(gone) is None
+
+
+def _interrupt_undo(engine, monkeypatch, keep, merge_id):
+    """Run an undo that fails right after it saved the restored keeper."""
+    index_single = engine.builder.index_single
+
+    def fail_on_keeper(path):
+        if parse_node(path.read_text()).id == keep:
+            raise OSError("disk error")
+        return index_single(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.builder, "index_single", fail_on_keeper)
+        with pytest.raises(OSError, match="disk error"):
+            engine.undo_merge(merge_id)
+
+
+@pytest.mark.parametrize("rewritten", [True, False])
+def test_undo_completes_after_an_attempt_that_failed_on_the_keeper(
+    engine, monkeypatch, rewritten
+):
+    """Without merged content only the connections tell the merged keeper from the original."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=gone, edge=EdgeType.supports))
+    before = _dump(engine, keep), _dump(engine, gone)
+    merge_id = _merge_id(engine.execute_merge(
+        keep, gone, merged_content="Both texts, merged." if rewritten else None, keep_first=True
+    ))
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge"), result
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    row = engine.db.conn.execute("SELECT content FROM nodes WHERE id = ?", (keep,)).fetchone()
+    assert row["content"] == "The keeper's own text."
+    assert engine.db.conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE source_id = ? AND target_id = ? "
+        "AND edge_type = 'supports'", (keep, gone)
+    ).fetchone()[0] == 1
+    assert engine.db.conn.execute(
+        "SELECT undone_at FROM merge_history WHERE id = ?", (merge_id,)
+    ).fetchone()[0] is not None
+
+
+def test_undo_refuses_an_edit_made_after_a_failed_attempt(engine, monkeypatch):
+    keep, _, _, _, merge_id = _merge_with_content(engine)
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    engine.update_node(keep, UpdateNodeRequest(title="A later edit"))
+
+    result = engine.undo_merge(merge_id)
+
+    assert "Nothing was undone" in result
+    assert engine.file_store.load(keep).title == "A later edit"
+
+
+@pytest.mark.parametrize("fields", [("content",), ("content", "title", "tags")])
+def test_undo_refuses_when_a_person_put_original_values_back(engine, fields):
+    """No undo ran, so original values on the keeper are an edit, even all of them."""
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    node = engine.file_store.load(keep)
+    for field in fields:
+        setattr(node, field, before[0][field])
+    engine.file_store.save(node)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "Nothing was undone" in result
+    assert engine.file_store.load(gone) is None
 
 
 def test_undo_keeps_what_the_keeper_gained_without_an_edit(engine):

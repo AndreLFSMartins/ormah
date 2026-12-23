@@ -319,6 +319,55 @@ class TestMergeSourcesMatchPhase1:
         assert engine.file_store.load(second) is not None
 
 
+class TestRefusedMergeKeepsNoVerdict:
+    """The memo that hides a judged pair is shared by the link, conflict and merge finders."""
+
+    @staticmethod
+    def _offered(engine, a, b) -> bool:
+        from ormah.background.duplicate_merger import _find_merge_candidates
+
+        pairs = [{c["node_a"]["id"], c["node_b"]["id"]} for c in _find_merge_candidates(engine, 25)]
+        return {a, b} in pairs
+
+    @staticmethod
+    def _submit(engine, a, b, edge_type, *, merge_issued=True) -> dict:
+        issued = _issued(engine, (a, b))
+        issued["conflict_candidates"] = issued["merge_candidates"]
+        if not merge_issued:
+            issued["merge_candidates"] = []
+        return engine.apply_maintenance_results(
+            {"edges": [{"node_a_id": a, "node_b_id": b, "edge_type": edge_type}],
+             "merges": [{"keep_id": a, "discard_id": b, "merged_content": "placeholder"}]},
+            issued=issued,
+        )
+
+    @pytest.mark.parametrize("merge_issued", [True, False])
+    @pytest.mark.parametrize("edge_type", ["none", "evolved_from"])
+    def test_a_pair_judged_in_the_same_submission_is_offered_again(
+        self, engine, three, edge_type, merge_issued
+    ):
+        a, b, _ = three
+        assert self._offered(engine, a, b)
+
+        counts = self._submit(engine, a, b, edge_type, merge_issued=merge_issued)
+
+        assert (counts["merges"], counts["refused_merges"]) == (0, 1)
+        assert counts["edges"] == (edge_type != "none")
+        assert self._offered(engine, a, b)
+
+    def test_a_verdict_from_an_earlier_run_stays(self, engine, three):
+        a, b, _ = three
+        engine.apply_maintenance_results(
+            {"edges": [{"node_a_id": a, "node_b_id": b, "edge_type": "none"}]}
+        )
+        assert not self._offered(engine, a, b)
+
+        counts = self._submit(engine, a, b, "none")
+
+        assert counts["refused_merges"] == 1
+        assert not self._offered(engine, a, b)
+
+
 class _ObservedManager(MaintenanceManager):
     """Expose phase completion as events, so the test waits on a condition."""
 

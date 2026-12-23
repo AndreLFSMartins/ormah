@@ -93,7 +93,7 @@ Instead it:
 
 In other words, duplicate merging keeps one existing node, updates it if needed, and removes the other; it does not create a separate canonical merged node.
 
-`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access or a score that the keeper gained since is not an edit; undo keeps it.
+`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access or a score that the keeper gained since is not an edit; undo keeps it. An undo that failed midway can be repeated.
 
 ## Consolidator
 

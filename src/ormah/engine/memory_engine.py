@@ -58,7 +58,7 @@ from ormah.models.node import (
     normalize_space,
 )
 from ormah.store.file_store import FileStore, UnresolvedNodeReference
-from ormah.store.markdown import parse_node
+from ormah.store.markdown import parse_node, serialize_node
 from ormah.text.tokens import STOP_WORDS
 
 logger = logging.getLogger(__name__)
@@ -2664,9 +2664,9 @@ class MemoryEngine:
         path = self.file_store.save(kept)
         self.builder.index_single(path)
         self._index_embedding(kept)
-        # The merge does not write the keeper's file again. Read back, because undo_merge
-        # compares it with a parsed file and the round trip can normalize a field.
-        kept_merged = self.file_store.resolve(kept.id).model_dump(mode="json")
+        # undo_merge compares this with a parsed file, and the round trip can normalize a
+        # field. Never read the file for it: an edit made since the save would pass as ours.
+        kept_merged = parse_node(serialize_node(kept)).model_dump(mode="json")
 
         with self.db.transaction() as conn:
             # Delete removed node from index
@@ -2918,8 +2918,8 @@ class MemoryEngine:
         the full merge IDs to retry with.
 
         Both nodes return to their state before the merge. If the kept node was edited
-        since, nothing is undone. A row without a snapshot of the kept node restores the
-        removed node only.
+        since, nothing is undone. An attempt that failed midway can be repeated. A row
+        without a snapshot of the kept node restores the removed node only.
         """
         merge_id = merge_id.strip() if isinstance(merge_id, str) else ""
         row = self.db.conn.execute(
@@ -3052,16 +3052,23 @@ class MemoryEngine:
         before = json.loads(row["kept_node_snapshot"])
         merged = json.loads(row["kept_node_merged"])
         current = current_node.model_dump(mode="json")
-        edited = sorted(
-            f for f in current
-            if f not in _KEPT_ACROSS_UNDO and f != "connections" and current[f] != merged.get(f)
+        compared = [f for f in current if f not in _KEPT_ACROSS_UNDO and f != "connections"]
+        edited = sorted(f for f in compared if current[f] != merged.get(f))
+        # An undo that failed midway left the keeper restored and the removed node live.
+        # Both are required: original values alone can be a person's edit.
+        interrupted = (
+            all(current[f] == before.get(f) for f in compared)
+            and self.file_store.resolve(row["removed_node_id"]) is not None
         )
-        if edited:
+        if edited and not interrupted:
             return None, f"the kept node {kept_id} changed after the merge ({', '.join(edited)})."
 
         # Links change without an edit (the auto-linker adds them): carry those changes over.
         dropped = [c for c in merged["connections"] if c not in current["connections"]]
-        gained = [c for c in current["connections"] if c not in merged["connections"]]
+        gained = [
+            c for c in current["connections"]
+            if c not in merged["connections"] and c not in before["connections"]
+        ]
         return MemoryNode.model_validate({
             **before,
             **{f: current[f] for f in _KEPT_ACROSS_UNDO},
@@ -3247,9 +3254,9 @@ class MemoryEngine:
         ``_outside_assignment``), and a merge also needs both sources shown in full and
         unchanged since (see ``_unseen_merge_source``). A merge whose ``merged_content``
         would erase a source is refused with or without it. ``refused_merges`` counts every
-        merge refused by one of these checks; none records a verdict, so the pair comes
-        back. Every decision that was not applied is listed in
-        ``errors`` as ``{kind, ids, reason}``; the rest of the submission still applies.
+        merge refused by one of these checks; none leaves a verdict from this submission,
+        its edges included, so the pair comes back. Every decision that was not
+        applied is listed in ``errors`` as ``{kind, ids, reason}``; the rest of the submission still applies.
         """
         from ormah.background.auto_linker import _apply_edge
         from ormah.background.consolidator import _apply_consolidation
@@ -3258,6 +3265,13 @@ class MemoryEngine:
             "edges": 0, "merges": 0, "refused_merges": 0, "consolidations": 0, "skipped": 0,
             "unresolved": 0, "errors": [],
         }
+
+        started = datetime.now(timezone.utc).isoformat()
+        refused_pairs: list[tuple[str, ...]] = []
+
+        def refuse_merge(ids: list[str]) -> None:
+            summary["refused_merges"] += 1
+            refused_pairs.append(tuple(sorted(ids)))
 
         def record(kind: str, ids: list, reason: str) -> None:
             summary["errors"].append({"kind": kind, "ids": ids, "reason": reason})
@@ -3296,7 +3310,7 @@ class MemoryEngine:
                 m.get("merged_content"), ids
             )
             if reason is not None:
-                summary["refused_merges"] += 1
+                refuse_merge(ids)
                 return reason
             self.execute_merge(
                 ids[0],
@@ -3343,7 +3357,7 @@ class MemoryEngine:
                         pinned[kind].append((decision, submitted, ids))
                         continue
                     if kind == "merge":
-                        summary["refused_merges"] += 1
+                        refuse_merge(ids)
                 except Exception as exc:
                     reason = f"{type(exc).__name__}: {exc}"
                 record(kind, submitted, reason)
@@ -3359,6 +3373,16 @@ class MemoryEngine:
                     reason = f"{type(exc).__name__}: {exc}"
                 if reason is not None:
                     record(kind, submitted, reason)
+
+        # An edge of this submission marks its pair as judged, and that mark also hides the
+        # pair from the merge finder. A mark from an earlier run is older and stays.
+        if refused_pairs:
+            with self.db.transaction() as conn:
+                conn.executemany(
+                    "DELETE FROM auto_link_checked "
+                    "WHERE node_a = ? AND node_b = ? AND checked_at >= ?",
+                    [(*pair, started) for pair in refused_pairs],
+                )
 
         # Skip the stamp if the Phase 1 that produced these results had a
         # failed batch — apply_maintenance_results is a separate MCP call

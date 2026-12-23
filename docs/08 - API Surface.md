@@ -128,7 +128,8 @@ what the job issued: an edge needs a link or conflict pair (or a merge pair, wit
 A merge is also refused when `merged_content` is empty, is `placeholder`, or is
 shorter than the shorter source, when a source was not shown in full, or when its title,
 content, type or space changed after Phase 1. A refused merge counts in `refused_merges`
-and records no verdict, so the pair comes back in a later run. An applied merge keeps the
+and leaves no verdict, not even from an edge of the same submission, so the pair comes
+back in a later run. An applied merge keeps the
 node named in `keep_id`. An exception while applying an item is listed the
 same way. The rest of the submission still applies.
 
