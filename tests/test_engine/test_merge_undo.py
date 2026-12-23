@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
+from ormah.background.auto_cluster import run_auto_cluster
+from ormah.background.decay_manager import run_decay
 from ormah.models.node import (
     ConnectRequest,
     CreateNodeRequest,
     EdgeType,
     NodeType,
+    Tier,
     UpdateNodeRequest,
 )
+from ormah.store.markdown import parse_node
+from tests.confirmed_use_helpers import reinforce
 
 
 def _create_node(engine, title="Test", content="Test content", node_type=NodeType.fact, **kwargs):
@@ -901,3 +909,816 @@ def test_dropping_an_invalid_label_unlocks_the_space_it_had_locked(engine):
     assert engine.file_store.load(kept).space_locked is False
     row = engine.db.conn.execute("SELECT space_locked FROM nodes WHERE id = ?", (kept,)).fetchone()
     assert row["space_locked"] == 0
+
+
+# --- The caller names the keeper ---
+
+def _set_tier(engine, node_id, tier):
+    node = engine.file_store.load(node_id)
+    node.tier = tier
+    engine.builder.index_single(engine.file_store.save(node))
+
+
+def _dump(engine, node_id):
+    """The stored node without `updated`, which every mutation stamps."""
+    dump = engine.file_store.load(node_id).model_dump(mode="json")
+    del dump["updated"]
+    return dump
+
+
+def _merge_id(result):
+    return result.split("Merge ID: ")[1].strip()
+
+
+def test_phase2_merge_keeps_the_node_named_in_keep_id(engine):
+    """A outranks B by tier and by length, so the quality rule alone would keep A."""
+    id_a, _ = _create_node(engine, title="A", content="A long core memory about the export job.")
+    id_b, _ = _create_node(engine, title="B", content="Export job.")
+    _set_tier(engine, id_a, Tier.core)
+
+    counts = engine.apply_maintenance_results(
+        {"merges": [{"keep_id": id_b, "discard_id": id_a}]}
+    )
+
+    assert (counts["merges"], counts["errors"]) == (1, [])
+    assert engine.file_store.load(id_b).content == "Export job."
+    assert engine.file_store.load(id_a) is None
+
+
+def test_keep_first_never_removes_the_self_node(engine):
+    id_b, _ = _create_node(engine, title="B", content="A long memory about the user. " * 20)
+
+    engine.execute_merge(id_b, engine.user_node_id, keep_first=True)
+
+    assert engine.file_store.load(engine.user_node_id) is not None
+    assert engine.file_store.load(id_b) is None
+
+
+def _set(engine, node_id, **fields):
+    """Write stored fields that no request can set, in the file and in the row."""
+    node = engine.file_store.load(node_id)
+    for name, value in fields.items():
+        setattr(node, name, value)
+    engine.builder.index_single(engine.file_store.save(node))
+
+
+def _days_ago(days):
+    return datetime.now(timezone.utc) - timedelta(days=days)
+
+
+def _stale_keeper_and_source(engine, source_tier):
+    """The agent keeps a stale archival memory and discards one of *source_tier* in use."""
+    source, _ = _create_node(engine, title="Source", content="A memory in use.")
+    keep, _ = _create_node(engine, title="Keep", content="A stale memory.")
+    _set(engine, source, tier=source_tier, last_accessed=_days_ago(1),
+         last_review=_days_ago(2), stability=9.0)
+    _set(engine, keep, tier=Tier.archival, archived_at=_days_ago(300),
+         last_accessed=_days_ago(400), last_review=_days_ago(401), stability=1.0)
+    return keep, source
+
+
+def _tier_in_index(engine, node_id):
+    return engine.db.conn.execute(
+        "SELECT tier FROM nodes WHERE id = ?", (node_id,)
+    ).fetchone()["tier"]
+
+
+def _core_count(engine):
+    return engine.db.conn.execute(
+        "SELECT COUNT(*) FROM nodes WHERE tier = 'core'"
+    ).fetchone()[0]
+
+
+def test_a_working_memory_merged_into_an_archival_keep_id_survives_the_next_decay(engine):
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    run_decay(engine)
+    assert _tier_in_index(engine, source) == "working"
+
+    counts = engine.apply_maintenance_results(
+        {"merges": [{"keep_id": keep, "discard_id": source}]}
+    )
+    run_decay(engine)
+
+    assert (counts["merges"], counts["errors"]) == (1, [])
+    assert _tier_in_index(engine, keep) == "working"
+    kept = engine.file_store.load(keep)
+    assert (kept.tier, kept.archived_at) == (Tier.working, None)
+
+
+def test_a_core_memory_merged_into_an_archival_keep_id_adds_no_core_node(engine):
+    keep, source = _stale_keeper_and_source(engine, Tier.core)
+    core = _core_count(engine)
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    assert _tier_in_index(engine, keep) == "core"
+    assert _core_count(engine) == core
+
+
+def test_a_raised_keeper_keeps_the_later_clock_of_the_two(engine):
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    used, reviewed = _days_ago(0.1), _days_ago(0.2)
+    _set(engine, keep, last_accessed=used, last_review=reviewed, stability=20.0)
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    kept = engine.file_store.load(keep)
+    assert kept.tier is Tier.working
+    assert (kept.last_accessed, kept.last_review, kept.stability) == (used, reviewed, 20.0)
+
+
+def test_a_raised_keeper_survives_decay_when_its_source_had_no_stability(engine):
+    """Decay reads a stability of 0 as the initial one, so the keeper must not get less."""
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    _set(engine, source, stability=0.0, last_accessed=_days_ago(0.5))
+    _set(engine, keep, stability=0.1)
+    run_decay(engine)
+    assert _tier_in_index(engine, source) == "working"
+
+    engine.execute_merge(keep, source, keep_first=True)
+    run_decay(engine)
+
+    assert _tier_in_index(engine, keep) == "working"
+
+
+def test_the_self_node_kept_against_keep_id_takes_the_higher_tier(engine):
+    self_id = engine.user_node_id
+    named, _ = _create_node(engine, title="Named", content="A core memory about the user.")
+    _set_tier(engine, named, Tier.core)
+    _set_tier(engine, self_id, Tier.working)
+
+    engine.execute_merge(named, self_id, keep_first=True)
+
+    assert engine.file_store.load(named) is None
+    assert engine.file_store.load(self_id).tier is Tier.core
+
+
+def test_a_source_of_a_lower_tier_leaves_the_tier_and_clock_of_keep_id(engine):
+    stale, used = _stale_keeper_and_source(engine, Tier.working)
+    fields = ("tier", "archived_at", "last_accessed", "last_review", "stability")
+    before = _dump(engine, used)
+
+    engine.execute_merge(used, stale, keep_first=True)
+
+    after = _dump(engine, used)
+    assert [after[f] for f in fields] == [before[f] for f in fields]
+
+
+# --- The kept node gets the later validity ---
+
+_PAST = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_FUTURE = datetime(2999, 1, 1, tzinfo=timezone.utc)
+
+
+def _keeper_and_source_valid_until(engine, keep_until, source_until, keep_tier=Tier.working):
+    """Two preferences. The agent keeps the first."""
+    keep, _ = _create_node(
+        engine, title="Keep", content="Prefers tabs.", node_type=NodeType.preference)
+    source, _ = _create_node(
+        engine, title="Source", content="Likes tabs.", node_type=NodeType.preference)
+    _set(engine, keep, tier=keep_tier, valid_until=keep_until)
+    _set(engine, source, tier=Tier.working, valid_until=source_until)
+    return keep, source
+
+
+def test_a_valid_preference_merged_into_an_expired_keep_id_stays_searchable(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST, None, keep_tier=Tier.archival)
+    before = _dump(engine, keep), _dump(engine, source)
+    assert engine.has_searchable_preferences()
+
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+
+    assert engine.has_searchable_preferences()
+    assert engine.file_store.load(keep).valid_until is None
+    _assert_undone(engine, merge_id, keep, source, before)
+    assert engine.file_store.load(keep).valid_until == _PAST
+
+
+@pytest.mark.parametrize("keep_until, source_until, expected", [
+    (_PAST, None, None),
+    (None, _PAST, None),
+    (_PAST, _FUTURE, _FUTURE),
+    (_FUTURE, _PAST, _FUTURE),
+])
+def test_the_kept_node_gets_the_later_validity_at_equal_tiers(
+    engine, keep_until, source_until, expected
+):
+    keep, source = _keeper_and_source_valid_until(engine, keep_until, source_until)
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    assert engine.file_store.load(keep).valid_until == expected
+    row = engine.db.conn.execute(
+        "SELECT valid_until FROM nodes WHERE id = ?", (keep,)
+    ).fetchone()["valid_until"]
+    assert row == (expected and expected.isoformat())
+
+
+def test_the_later_validity_compares_a_date_without_a_timezone(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST.replace(tzinfo=None), _FUTURE)
+    stored = engine.file_store._locate(keep).read_text()
+    assert "2020-01-01T00:00:00" in stored and "2020-01-01T00:00:00Z" not in stored
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    assert engine.file_store.load(keep).valid_until == _FUTURE
+
+
+def test_undo_refuses_a_validity_set_after_the_merge(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST, None)
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    engine.mark_outdated(keep)
+    outdated = engine.file_store.load(keep)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(valid_until)" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep) == outdated
+    assert engine.file_store.load(source) is None
+
+
+# --- Undo restores the keeper ---
+
+def _merge_with_content(engine):
+    """Keeper K links to R and to C; R brings a tag. Returns the ids and the dumps."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    other, _ = _create_node(engine, title="Other", content="An unrelated neighbour.")
+    for target in (gone, other):
+        engine.connect(ConnectRequest(source_id=keep, target_id=target, edge=EdgeType.supports))
+    engine.update_node(gone, UpdateNodeRequest(tags=["test", "from-removed"]))
+    before = _dump(engine, keep), _dump(engine, gone)
+    result = engine.execute_merge(
+        keep, gone, merged_content="Both texts, merged.", merged_title="Merged", keep_first=True
+    )
+    assert engine.file_store.load(keep).content == "Both texts, merged."
+    return keep, gone, other, before, _merge_id(result)
+
+
+def test_undo_restores_both_originals(engine):
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+
+    engine.undo_merge(merge_id)
+
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    row = engine.db.conn.execute(
+        "SELECT title, content FROM nodes WHERE id = ?", (keep,)
+    ).fetchone()
+    assert tuple(row) == ("Keeper", "The keeper's own text.")
+    targets = {
+        r["target_id"] for r in engine.db.conn.execute(
+            "SELECT target_id FROM edges WHERE source_id = ? AND edge_type = 'supports'", (keep,)
+        )
+    }
+    assert targets == {gone, other}
+
+
+def test_undo_refuses_when_the_keeper_was_edited_after_the_merge(engine):
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+    engine.update_node(keep, UpdateNodeRequest(content="A later edit."))
+    edited = engine.file_store.load(keep).model_dump(mode="json")
+
+    result = engine.undo_merge(merge_id)
+
+    assert "content" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep).model_dump(mode="json") == edited
+    assert engine.file_store.load(gone) is None
+    undone = engine.db.conn.execute(
+        "SELECT undone_at FROM merge_history WHERE id = ?", (merge_id,)
+    ).fetchone()[0]
+    assert undone is None
+
+
+def test_undo_refuses_when_the_keeper_was_edited_while_the_merge_embedded_it(engine, monkeypatch):
+    """The editor writes the file after the merge saved it and before the history row."""
+    index_embedding = engine._index_embedding
+
+    def edit_then_embed(node):
+        if node.content == "Both texts, merged.":
+            edited = engine.file_store.load(node.id)
+            edited.title = "An external edit"
+            engine.file_store.save(edited)
+        index_embedding(node)
+
+    monkeypatch.setattr(engine, "_index_embedding", edit_then_embed)
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(title)" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep).title == "An external edit"
+    assert engine.file_store.load(gone) is None
+
+
+def _interrupt_undo(engine, monkeypatch, keep, merge_id):
+    """Run an undo that fails right after it saved the restored keeper."""
+    index_single = engine.builder.index_single
+
+    def fail_on_keeper(path):
+        if parse_node(path.read_text()).id == keep:
+            raise OSError("disk error")
+        return index_single(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.builder, "index_single", fail_on_keeper)
+        with pytest.raises(OSError, match="disk error"):
+            engine.undo_merge(merge_id)
+
+
+@pytest.mark.parametrize("rewritten", [True, False])
+def test_undo_completes_after_an_attempt_that_failed_on_the_keeper(
+    engine, monkeypatch, rewritten
+):
+    """Without merged content only the connections tell the merged keeper from the original."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=gone, edge=EdgeType.supports))
+    before = _dump(engine, keep), _dump(engine, gone)
+    merge_id = _merge_id(engine.execute_merge(
+        keep, gone, merged_content="Both texts, merged." if rewritten else None, keep_first=True
+    ))
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge"), result
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    row = engine.db.conn.execute("SELECT content FROM nodes WHERE id = ?", (keep,)).fetchone()
+    assert row["content"] == "The keeper's own text."
+    assert engine.db.conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE source_id = ? AND target_id = ? "
+        "AND edge_type = 'supports'", (keep, gone)
+    ).fetchone()[0] == 1
+    assert engine.db.conn.execute(
+        "SELECT undone_at FROM merge_history WHERE id = ?", (merge_id,)
+    ).fetchone()[0] is not None
+
+
+def test_undo_refuses_an_edit_made_after_a_failed_attempt(engine, monkeypatch):
+    keep, _, _, _, merge_id = _merge_with_content(engine)
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    engine.update_node(keep, UpdateNodeRequest(title="A later edit"))
+
+    result = engine.undo_merge(merge_id)
+
+    assert "Nothing was undone" in result
+    assert engine.file_store.load(keep).title == "A later edit"
+
+
+@pytest.mark.parametrize("fields", [("content",), ("content", "title", "tags")])
+def test_undo_refuses_when_a_person_put_original_values_back(engine, fields):
+    """No undo ran, so original values on the keeper are an edit, even all of them."""
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    node = engine.file_store.load(keep)
+    for field in fields:
+        setattr(node, field, before[0][field])
+    engine.file_store.save(node)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "Nothing was undone" in result
+    assert engine.file_store.load(gone) is None
+
+
+def test_undo_keeps_what_the_keeper_gained_without_an_edit(engine):
+    """A background link, an access or a new score is not an edit of the memory."""
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+    late, _ = _create_node(engine, title="Late", content="A memory linked later.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=late, edge=EdgeType.related_to))
+    node = engine.file_store.load(keep)
+    node.access_count = 7
+    node.importance = 0.9
+    engine.file_store.save(node)
+
+    engine.undo_merge(merge_id)
+
+    restored = engine.file_store.load(keep)
+    assert restored.content == before[0]["content"]
+    assert (restored.access_count, restored.importance) == (7, 0.9)
+    assert {gone, other, late} <= {c.target for c in restored.connections}
+
+
+def test_undo_does_not_bring_back_a_connection_dropped_after_the_merge(engine):
+    keep, gone, other, _, merge_id = _merge_with_content(engine)
+    node = engine.file_store.load(keep)
+    node.connections = [c for c in node.connections if c.target != other]
+    engine.file_store.save(node)
+
+    engine.undo_merge(merge_id)
+
+    targets = {c.target for c in engine.file_store.load(keep).connections}
+    assert gone in targets and other not in targets
+
+
+def test_undo_waits_for_the_later_merge_that_removed_the_keeper(engine):
+    keep, gone, other, before, first = _merge_with_content(engine)
+    second = _merge_id(engine.execute_merge(other, keep, keep_first=True))
+
+    refused = engine.undo_merge(first)
+
+    assert second in refused and "Nothing was undone" in refused
+    assert engine.file_store.load(gone) is None
+
+    engine.undo_merge(second)
+    engine.undo_merge(first)
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+
+
+def test_merges_into_one_keeper_are_undone_latest_first(engine):
+    keep, gone, other, before, first = _merge_with_content(engine)
+    second = _merge_id(engine.execute_merge(keep, other, keep_first=True))
+
+    refused = engine.undo_merge(first)
+
+    assert second in refused and "Nothing was undone" in refused
+    assert engine.undo_merge(second).startswith("Undone merge")
+    assert engine.undo_merge(first).startswith("Undone merge")
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+
+
+def test_undo_restores_the_removed_node_when_the_keeper_was_deleted(engine):
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    engine.delete_node(keep)
+
+    engine.undo_merge(merge_id)
+
+    assert engine.file_store.load(keep) is None
+    assert _dump(engine, gone) == before[1]
+
+
+def test_undo_of_a_row_without_a_keeper_snapshot_restores_the_removed_node_only(engine):
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    engine.update_node(keep, UpdateNodeRequest(content="A later edit."))
+    with engine.db.transaction() as conn:
+        conn.execute(
+            "UPDATE merge_history SET kept_node_snapshot = NULL, kept_node_merged = NULL "
+            "WHERE id = ?", (merge_id,),
+        )
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge")
+    assert engine.file_store.load(keep).content == "A later edit."
+    assert _dump(engine, gone) == before[1]
+
+
+# --- A change with no edit does not block the undo ---
+
+def _assert_undone(engine, merge_id, keep, gone, before, **kept_live):
+    """Both originals are back, except the *kept_live* fields of the keeper."""
+    result = engine.undo_merge(merge_id)
+    assert result.startswith("Undone merge"), result
+    assert _dump(engine, keep) == {**before[0], **kept_live}
+    assert _dump(engine, gone) == before[1]
+
+
+def test_undo_restores_the_tier_and_clock_of_a_raised_keeper(engine):
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    before = _dump(engine, keep), _dump(engine, source)
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    assert engine.file_store.load(keep).tier is Tier.working
+
+    _assert_undone(engine, merge_id, keep, source, before)
+
+
+def test_undo_after_decay_archived_the_keeper_keeps_it_archival(engine):
+    keep, gone, _, before, merge_id = _merge_with_content(engine)
+    _set(engine, keep, last_accessed=_days_ago(90))
+    run_decay(engine)
+    now = _dump(engine, keep)
+    assert now["tier"] == "archival" and now["archived_at"] is not None
+
+    _assert_undone(engine, merge_id, keep, gone, before, **{
+        f: now[f] for f in ("tier", "archived_at", "last_accessed")
+    })
+
+
+def test_undo_after_a_confirmed_use_promoted_the_keeper_keeps_it_working(engine):
+    """The promoted keeper must not get the archive date it had before the merge."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    for node_id in (keep, gone):
+        _set(engine, node_id, tier=Tier.archival, archived_at=_days_ago(30))
+    before = _dump(engine, keep), _dump(engine, gone)
+    merge_id = _merge_id(
+        engine.execute_merge(keep, gone, merged_content="Both.", keep_first=True)
+    )
+    reinforce(engine, keep)
+    now = _dump(engine, keep)
+    assert (now["tier"], now["archived_at"]) == ("working", None)
+
+    _assert_undone(engine, merge_id, keep, gone, before, **{
+        f: now[f] for f in
+        ("tier", "archived_at", "last_accessed", "access_count", "stability", "last_review")
+    })
+
+
+def test_undo_after_auto_cluster_gave_the_keeper_a_space_keeps_the_space(engine):
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+    engine.update_node(other, UpdateNodeRequest(space="project-x"))
+    run_auto_cluster(engine)
+    assert engine.file_store.load(keep).space == "project-x"
+
+    _assert_undone(engine, merge_id, keep, gone, before, space="project-x")
+
+
+def test_undo_keeps_the_archive_date_of_a_raised_keeper_that_decayed_again(engine):
+    """Its tier equals the one before the merge; only the archive date tells them apart."""
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    old = engine.file_store.load(keep).archived_at
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    _set(engine, keep, last_accessed=_days_ago(90))
+    run_decay(engine)
+    archived = engine.file_store.load(keep).archived_at
+    assert archived is not None and archived != old
+
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+
+    kept = engine.file_store.load(keep)
+    assert (kept.tier, kept.archived_at) == (Tier.archival, archived)
+
+
+def test_a_raised_keeper_that_keeps_a_later_tier_also_keeps_the_raised_clock(engine):
+    """Working with the clock from before the merge, the next decay would archive it."""
+    keep, source = _stale_keeper_and_source(engine, Tier.core)
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    engine.update_node(keep, UpdateNodeRequest(tier=Tier.working))
+
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+    run_decay(engine)
+
+    assert _tier_in_index(engine, keep) == "working"
+
+
+def test_undo_refuses_a_keeper_that_was_consolidated_after_the_merge(engine):
+    keep, gone, other, _, merge_id = _merge_with_content(engine)
+    engine._mark_superseded(keep, other)
+    engine.update_node(keep, UpdateNodeRequest(tier=Tier.archival))
+    consolidated = engine.file_store.load(keep)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(superseded_by)" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep) == consolidated
+    assert engine.file_store.load(gone) is None
+
+
+@pytest.mark.parametrize("new_space", [None, "project-x"])
+def test_undo_refuses_only_when_a_released_space_was_filled(engine, new_space):
+    """The merge drops the keeper's invalid self label and the lock that came with it."""
+    keep = _labelled(engine, _LONG, ingested=True)
+    gone = _labelled(engine, "Short.", ingested=True, about_self=False)
+    before = _dump(engine, keep), _dump(engine, gone)
+    merge_id = _merge_id(engine.execute_merge(keep, gone))
+    assert before[0]["space_locked"] and not engine.file_store.load(keep).space_locked
+    if new_space is None:
+        _assert_undone(engine, merge_id, keep, gone, before)
+        return
+    neighbour, _ = _create_node(engine, title="N", content="A neighbour.", space=new_space)
+    engine.connect(ConnectRequest(source_id=keep, target_id=neighbour))
+    run_auto_cluster(engine)
+    filled = engine.file_store.load(keep)
+    assert filled.space == new_space
+
+    result = engine.undo_merge(merge_id)
+
+    assert "locked space" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep) == filled
+    assert engine.file_store.load(gone) is None
+
+
+@pytest.mark.parametrize("source_tier", [Tier.working, Tier.archival])
+def test_a_retry_keeps_the_tier_that_changed_after_the_failed_attempt(
+    engine, monkeypatch, source_tier
+):
+    """Promoted after the attempt, a keeper that the merge raised has the merge's tier again."""
+    keep, source = _stale_keeper_and_source(engine, source_tier)
+    merge_id = _merge_id(engine.execute_merge(
+        keep, source, merged_content="Both texts, merged.", keep_first=True
+    ))
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    assert engine.file_store.load(keep).tier is Tier.archival
+    engine.update_node(keep, UpdateNodeRequest(tier=Tier.working))
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge"), result
+    kept = engine.file_store.load(keep)
+    assert (kept.content, kept.tier, kept.archived_at) == ("A stale memory.", Tier.working, None)
+
+
+def test_a_retry_restores_the_tier_when_the_attempt_never_reached_the_keeper(
+    engine, monkeypatch
+):
+    keep, source = _stale_keeper_and_source(engine, Tier.working)
+    before = _dump(engine, keep), _dump(engine, source)
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    _interrupt_undo(engine, monkeypatch, source, merge_id)
+    assert engine.file_store.load(keep).tier is Tier.working
+
+    _assert_undone(engine, merge_id, keep, source, before)
+
+
+# --- A retry does not overwrite the removed node that the failed attempt restored ---
+
+def test_a_retry_refuses_when_the_restored_node_was_edited(engine, monkeypatch):
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    engine.update_node(gone, UpdateNodeRequest(content="An edit after the failed attempt."))
+    nodes = engine.file_store.load(keep), engine.file_store.load(gone)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(content)" in result and gone in result and "Nothing was undone" in result
+    assert (engine.file_store.load(keep), engine.file_store.load(gone)) == nodes
+    assert engine.list_merges()[0]["undone_at"] is None
+
+
+def test_a_retry_keeps_what_the_restored_node_gained_without_an_edit(engine, monkeypatch):
+    keep, gone, other, before, merge_id = _merge_with_content(engine)
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    engine.connect(ConnectRequest(source_id=gone, target_id=other, edge=EdgeType.related_to))
+    reinforce(engine, gone)
+    engine.update_node(gone, UpdateNodeRequest(tier=Tier.archival, space="project-x"))
+    live = _dump(engine, gone)
+
+    result = engine.undo_merge(merge_id)
+
+    assert result.startswith("Undone merge"), result
+    assert _dump(engine, gone) == live
+    assert _dump(engine, keep) == before[0]
+
+
+def test_a_retry_refuses_when_the_restored_node_cannot_be_read(engine, monkeypatch):
+    keep, gone, _, _, merge_id = _merge_with_content(engine)
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    path = engine.file_store._locate(gone)
+    path.write_text("---\nid: [unclosed\n---\nAn edit.")
+
+    result = engine.undo_merge(merge_id)
+
+    assert "Nothing was undone" in result
+    assert path.read_text().endswith("An edit.")
+
+
+@pytest.mark.parametrize("keeper_snapshot", [True, False])
+@pytest.mark.parametrize("fails_on_keeper", [True, False])
+@pytest.mark.parametrize("later_role", ["removed", "kept"])
+def test_a_retry_waits_for_the_later_merge_that_used_the_restored_node(
+    engine, monkeypatch, later_role, fails_on_keeper, keeper_snapshot
+):
+    """The first attempt restores the removed node, then a later merge uses it."""
+    keep, gone, _, before, first = _merge_with_content(engine)
+    third, _ = _create_node(engine, title="Third", content="A node with no connection.")
+    # The attempt fails with the keeper restored, or before it touched the keeper.
+    _interrupt_undo(engine, monkeypatch, keep if fails_on_keeper else gone, first)
+    if not keeper_snapshot:
+        with engine.db.transaction() as conn:
+            conn.execute(
+                "UPDATE merge_history SET kept_node_snapshot = NULL, kept_node_merged = NULL "
+                "WHERE id = ?", (first,),
+            )
+    pair = (third, gone) if later_role == "removed" else (gone, third)
+    second = _merge_id(engine.execute_merge(*pair, keep_first=True))
+    nodes = [engine.file_store.load(n) for n in (keep, gone, third)]
+
+    refused = engine.undo_merge(first)
+
+    assert f"merge {second} used the removed node after it; undo that merge first." in refused
+    assert "Nothing was undone" in refused
+    assert [engine.file_store.load(n) for n in (keep, gone, third)] == nodes
+    assert {m["id"]: m["undone_at"] for m in engine.list_merges()} == {first: None, second: None}
+
+    assert engine.undo_merge(second).startswith("Undone merge")
+    assert engine.undo_merge(first).startswith("Undone merge")
+    assert _dump(engine, gone) == before[1]
+    if keeper_snapshot:
+        assert _dump(engine, keep) == before[0]
+
+
+# --- A merge that fails before its history row ---
+
+def _keeper_in_index(engine, keep):
+    """The row, tags, vector and outgoing edges of the keeper."""
+    conn = engine.db.conn
+    return [
+        [tuple(r) for r in conn.execute(sql, (keep,))]
+        for sql in (
+            "SELECT title, content, tier, space, superseded_by FROM nodes WHERE id = ?",
+            "SELECT tag FROM node_tags WHERE node_id = ? ORDER BY tag",
+            "SELECT embedding FROM node_vectors WHERE id = ?",
+            "SELECT target_id, edge_type, weight FROM edges WHERE source_id = ? ORDER BY target_id",
+        )
+    ]
+
+
+def _raise_merge_error(*_):
+    raise OSError("merge step failed")
+
+
+@pytest.mark.parametrize("step", ["index_single", "embedding", "transaction", "history_row"])
+def test_a_merge_that_fails_before_its_history_row_leaves_both_originals(
+    engine, monkeypatch, step
+):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    engine.connect(ConnectRequest(source_id=keep, target_id=gone, edge=EdgeType.supports))
+    engine.update_node(gone, UpdateNodeRequest(tags=["test", "from-removed"]))
+    before = _dump(engine, keep), _dump(engine, gone)
+    indexed = _keeper_in_index(engine, keep)
+    assert all(indexed)
+
+    def merge():
+        return engine.execute_merge(
+            keep, gone, merged_content="Both texts, merged.", merged_title="Merged",
+            keep_first=True,
+        )
+
+    index_embedding = engine._index_embedding
+
+    def fail_on_the_merged_text(node):
+        if node.title == "Merged":
+            _raise_merge_error()
+        index_embedding(node)
+
+    with monkeypatch.context() as patch:
+        if step == "index_single":
+            patch.setattr(engine.builder, "index_single", _raise_merge_error)
+        elif step == "embedding":
+            patch.setattr(engine, "_index_embedding", fail_on_the_merged_text)
+        elif step == "transaction":
+            patch.setattr(engine.builder, "_remove_node", _raise_merge_error)
+        else:
+            engine.db.conn.execute(
+                "CREATE TRIGGER fail_history BEFORE INSERT ON merge_history "
+                "BEGIN SELECT RAISE(ABORT, 'merge step failed'); END"
+            )
+        with pytest.raises((OSError, sqlite3.IntegrityError), match="merge step failed"):
+            merge()
+    engine.db.conn.execute("DROP TRIGGER IF EXISTS fail_history")
+
+    assert (_dump(engine, keep), _dump(engine, gone)) == before
+    assert _keeper_in_index(engine, keep) == indexed
+    assert engine.list_merges() == []
+
+    _assert_undone(engine, _merge_id(merge()), keep, gone, before)
+
+
+def test_the_keeper_restored_after_a_failed_merge_is_newer_than_the_merged_file(
+    engine, monkeypatch
+):
+    """Sync keeps the later `updated`: a copy of the merged file must not win."""
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    merged = []
+
+    def fail_after_save(path):
+        merged.append(parse_node(path.read_text()))
+        raise OSError("merge step failed")
+
+    monkeypatch.setattr(engine.builder, "index_single", fail_after_save)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    restored = engine.file_store.load(keep)
+    assert merged[0].content == "Merged."
+    assert restored.content == "The keeper's own text."
+    assert restored.updated > merged[0].updated
+
+
+def test_a_failed_merge_leaves_an_edit_made_to_the_keeper_since_its_save(engine, monkeypatch):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+
+    def edit_then_fail(node):
+        edited = engine.file_store.load(node.id)
+        edited.content += " An external edit."
+        engine.file_store.save(edited)
+        raise OSError("merge step failed")
+
+    monkeypatch.setattr(engine, "_index_embedding", edit_then_fail)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    assert engine.file_store.load(keep).content == "Merged. An external edit."
+    assert engine.file_store.load(gone) is not None
+
+
+def test_a_failed_restore_of_the_keeper_does_not_hide_the_merge_error(
+    engine, monkeypatch, caplog
+):
+    keep, _ = _create_node(engine, title="Keeper", content="The keeper's own text.")
+    gone, _ = _create_node(engine, title="Removed", content="The removed text.")
+    save = engine.file_store.save
+
+    def save_only_the_merged(node):
+        if node.content != "Merged.":
+            raise OSError("restore failed")
+        return save(node)
+
+    monkeypatch.setattr(engine.file_store, "save", save_only_the_merged)
+    monkeypatch.setattr(engine.builder, "index_single", _raise_merge_error)
+    with pytest.raises(OSError, match="merge step failed"):
+        engine.execute_merge(keep, gone, merged_content="Merged.", keep_first=True)
+
+    assert f"Could not restore the kept node {keep}" in caplog.text

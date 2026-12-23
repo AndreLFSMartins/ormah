@@ -305,8 +305,8 @@ def test_formatter_emits_full_cluster_content():
     assert content in text, "cluster content was truncated before reaching the agent"
 
 
-def test_formatter_still_truncates_screening_pairs():
-    """Screening stays a screening view — 300 chars, unchanged."""
+def test_formatter_prints_pair_memories_as_the_server_sent_them():
+    """The server owns every cut and marks it; a cut here would be invisible."""
     long_content = "y" * 600
     node_a = {
         "id": "a", "title": "A", "type": "fact", "space": "s", "content": long_content,
@@ -314,7 +314,8 @@ def test_formatter_still_truncates_screening_pairs():
     node_b = dict(node_a, id="b", title="B")
     batches = {
         "summary": "1 link candidates",
-        "link_candidates": [{"node_a": node_a, "node_b": node_b, "similarity": 0.9}],
+        "nodes": {"a": node_a, "b": node_b},
+        "link_candidates": [{"node_a_id": "a", "node_b_id": "b", "similarity": 0.9}],
         "conflict_candidates": [],
         "merge_candidates": [],
         "consolidation_clusters": [],
@@ -322,8 +323,7 @@ def test_formatter_still_truncates_screening_pairs():
 
     text = mcp_adapter._format_maintenance_batches(batches, "job-1", None)
 
-    assert long_content not in text
-    assert long_content[:300] in text
+    assert text.count(long_content) == 2
 
 
 @pytest.mark.parametrize("expect_apply", [False, True])

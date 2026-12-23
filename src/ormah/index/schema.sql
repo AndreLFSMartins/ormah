@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS merge_history (
     kept_node_id TEXT NOT NULL,
     removed_node_id TEXT NOT NULL,
     removed_node_snapshot TEXT NOT NULL,  -- full MemoryNode JSON
+    kept_node_snapshot TEXT,              -- MemoryNode JSON of the keeper before the merge
+    kept_node_merged TEXT,                -- and right after it, so undo can detect a later edit;
+                                           -- both NULL for rows written before they existed
     original_edges TEXT NOT NULL,         -- JSON array of edge dicts
     remapped_edges TEXT,                  -- JSON array of edges execute_merge actually inserted
                                            -- (source_id, target_id, edge_type); NULL for rows

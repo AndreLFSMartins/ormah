@@ -208,14 +208,14 @@ def _find_merge_candidates(
             max_seeds = settings.duplicate_check_max_nodes_per_run
         watermark = get_watermark(engine.db.conn, DUPLICATE_WATERMARK_KEY)
         nodes = engine.db.conn.execute(
-            "SELECT id, content, title, type, seq FROM nodes "
+            "SELECT id, content, title, type, space, seq FROM nodes "
             "WHERE seq > ? ORDER BY seq ASC LIMIT ?",
             (watermark, max_seeds),
         ).fetchall()
     else:
-        # Legacy selection — byte-for-byte today's query (agent path).
+        # Legacy selection (agent path).
         nodes = engine.db.conn.execute(
-            "SELECT id, content, title, type, seq FROM nodes ORDER BY RANDOM()"
+            "SELECT id, content, title, type, space, seq FROM nodes ORDER BY RANDOM()"
         ).fetchall()
 
     checked: set[tuple[str, str]] = set()
@@ -287,7 +287,7 @@ def _find_merge_candidates(
                 continue
 
             other = engine.db.conn.execute(
-                "SELECT id, type, title, content FROM nodes WHERE id = ?", (match["id"],)
+                "SELECT id, type, title, content, space FROM nodes WHERE id = ?", (match["id"],)
             ).fetchone()
             if other is None or other["type"] != node["type"]:
                 continue
@@ -305,8 +305,8 @@ def _find_merge_candidates(
                     "id": row["id"],
                     "title": row["title"] or "",
                     "type": row["type"] or "",
-                    "space": "",
-                    "content": (row["content"] or "")[:400],
+                    "space": row["space"] or "",
+                    "content": row["content"] or "",
                 }
 
             candidates.append({

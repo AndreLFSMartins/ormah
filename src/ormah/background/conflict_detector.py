@@ -187,6 +187,10 @@ def _find_conflict_candidates(
             _BELIEF_TYPES,
         ).fetchall()
 
+    # The background run puts this content in an LLM prompt; Phase 1 needs it whole and
+    # does its own cuts (see maintenance_budget).
+    content_limit = 400 if delta else None
+
     checked: set[tuple[str, str]] = set()
     candidates: list[dict] = []
     barrier_hit = False
@@ -271,7 +275,7 @@ def _find_conflict_candidates(
                     "title": row["title"] or "",
                     "type": row["type"] or "",
                     "space": row["space"] or "",
-                    "content": (row["content"] or "")[:400],
+                    "content": (row["content"] or "")[:content_limit],
                     "created": row["created"] or "",
                 }
 

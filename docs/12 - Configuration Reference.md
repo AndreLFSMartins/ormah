@@ -310,10 +310,11 @@ backup taken before the upgrade.
 Claude Code saves an MCP result above 50,000 characters to a file, and the maintenance
 agent cannot read that file. Claude Code counts characters as JS `.length` does, so the
 budget is in UTF-16 code units: an emoji counts 2. The server takes candidates in turns
-from each batch until the next one does not fit. Candidates that do not fit stay pending
-for a later run. The value must be between 5,000 and 90,000. If
-`ORMAH_CLAUDE_MAINTENANCE_ENABLED` is true, the value must also hold one candidate at the
-field caps.
+from each batch and leaves out each one that does not fit. Those stay pending for a later
+run. A conflict or merge pair carries full content, so a pair larger than the whole budget
+is never issued. The value must be between 5,000 and 90,000. If
+`ORMAH_CLAUDE_MAINTENANCE_ENABLED` is true, the value must also hold one link pair or
+cluster at the field caps.
 
 `ORMAH_MAINTENANCE_TIMEOUT_MINUTES` is a positive integer, in minutes. It limits
 agent analysis starting when batches become ready. Preparation already reserves

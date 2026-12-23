@@ -65,7 +65,7 @@ def _ids_in_batches(batches: dict) -> set[str]:
     ids = set()
     for name in PAIR_BATCHES:
         for c in batches[name]:
-            ids.update((c["node_a"]["id"], c["node_b"]["id"]))
+            ids.update((c["node_a_id"], c["node_b_id"]))
     for cluster in batches["consolidation_clusters"]:
         ids.update(n["id"] for n in cluster)
     return ids
@@ -137,21 +137,22 @@ class TestBudgetAllocation:
 
     def test_summary_counts_only_emitted_candidates(self, engine, monkeypatch):
         _full_backlog(monkeypatch)
-        engine.settings.claude_maintenance_payload_max_chars = 9_000
+        engine.settings.claude_maintenance_payload_max_chars = 9_500
 
         batches = engine.get_maintenance_batches()
 
-        # A pair costs 1,104, a cluster 2,712; section headers 128 (link, conflict), 184 (merge),
-        # 88 (clusters). Turn 1 costs 6,552; turn 2 fits link and conflict, then 240 remain.
+        # A pair costs 112 plus 2 x 544 for its memories, a cluster 2,712; section headers 136
+        # (memories), 128 (link, conflict), 184 (merge), 88 (clusters). Turn 1 costs 6,976;
+        # turn 2 fits link and conflict, then 124 remain.
         assert batches["summary"] == (
             "2 link candidates, 2 conflict candidates, 1 merge candidates, 1 cluster(s)"
         )
         assert [len(batches[n]) for n in (*PAIR_BATCHES, "consolidation_clusters")] == [2, 2, 1, 1]
 
-    def test_batch_that_does_not_fit_leaves_the_turn_and_others_continue(
+    def test_item_that_does_not_fit_stays_out_and_the_other_batches_continue(
         self, engine, monkeypatch
     ):
-        big_cluster = [_node(title_len=200) for _ in range(5)]
+        big_cluster = [_node(title_len=200, content_len=500) for _ in range(5)]
         _patch_finders(
             monkeypatch,
             link=[_pair() for _ in range(5)],
@@ -159,20 +160,20 @@ class TestBudgetAllocation:
             merge=[_pair() for _ in range(5)],
             clusters=[big_cluster],
         )
-        # One turn of pairs costs 1,232 + 1,232 + 1,288; the cluster then needs 3,500 but
-        # 3,400 remain, and the second turn of pairs needs 3 x 1,104 = 3,312.
-        engine.settings.claude_maintenance_payload_max_chars = 3_752 + 3_400
+        # One turn of pairs costs 136 + 1,328 + 1,328 + 1,384; the cluster then needs 4,000 but
+        # 3,700 remain, and the second turn of pairs needs 3 x 1,200 = 3,600.
+        engine.settings.claude_maintenance_payload_max_chars = 4_176 + 3_700
 
         batches = engine.get_maintenance_batches()
 
         assert batches["consolidation_clusters"] == []
         assert [len(batches[n]) for n in PAIR_BATCHES] == [2, 2, 2]
 
-    @pytest.mark.parametrize("budget", [2_000, 3_000])
+    @pytest.mark.parametrize("budget", [1_600, 3_000])
     def test_pair_in_two_batches_is_emitted_or_cut_whole(self, engine, monkeypatch, budget):
         pair = _pair()
         _patch_finders(monkeypatch, link=[pair], merge=[dict(pair, score=0.9)])
-        # The link occurrence with its section header costs 1,232; both cost 1,232 + 1,288.
+        # The link occurrence with both headers costs 1,464; the merge one adds 184 + 112.
         engine.settings.claude_maintenance_payload_max_chars = budget
 
         batches = engine.get_maintenance_batches()
@@ -180,7 +181,123 @@ class TestBudgetAllocation:
         in_link = len(batches["link_candidates"]) == 1
         in_merge = len(batches["merge_candidates"]) == 1
         assert in_link == in_merge
-        assert in_link == (budget >= 2_520)
+        assert in_link == (budget >= 1_760)
+
+
+class TestPairEvidence:
+    """A merge or conflict pair reaches the agent whole; every other cut is marked."""
+
+    @staticmethod
+    def _seed_near_duplicates(engine, copies: int = 2) -> dict[str, str]:
+        from ormah.models.node import CreateNodeRequest, NodeType
+
+        engine.settings.auto_link_similarity_threshold = 999.0  # remember() must not link them
+        contents = [("Python indentation defines block scope. " * 60)[:1999] + end for end in "XYZ"[:copies]]
+        return {
+            engine.remember(CreateNodeRequest(
+                content=content, type=NodeType.fact, title="Python indentation", space="lang",
+            ))[0]: content
+            for content in contents
+        }
+
+    @pytest.mark.parametrize("batch", ["conflict_candidates", "merge_candidates"])
+    def test_real_pair_of_2000_characters_reaches_the_agent_whole(self, engine, batch):
+        engine.settings.conflict_check_all_spaces = True
+        contents = self._seed_near_duplicates(engine)
+
+        batches = engine.get_maintenance_batches()
+        text = _format(batches)
+
+        assert set(contents) in [{c["node_a_id"], c["node_b_id"]} for c in batches[batch]]
+        for node_id, content in contents.items():
+            assert len(content) == 2_000
+            node = batches["nodes"][node_id]
+            assert (node["content"], node["space"], node["complete"]) == (content, "lang", True)
+            assert content in text
+
+    def test_memory_in_two_pairs_appears_once(self, engine, monkeypatch):
+        shared = dict(_node(), content="shared body " * 100)
+        first, second = _pair(a=shared), _pair(b=shared)
+        _patch_finders(monkeypatch, merge=[first], conflict=[second])
+
+        batches = engine.get_maintenance_batches()
+
+        assert len(batches["nodes"]) == 3
+        assert _format(batches).count(shared["content"].strip()) == 1
+
+    def test_pairs_over_the_budget_stay_out_and_the_issued_ones_are_complete(
+        self, engine, monkeypatch
+    ):
+        # Contents of 2 x 20,000, 2 x 2,000 and 2 x 2,000 against 6,000: only one small pair
+        # fits, and the oversized pair in front does not keep it out.
+        big, small, later = (
+            _pair(a=_node(content_len=n), b=_node(content_len=n)) for n in (20_000, 2_000, 2_000)
+        )
+        _patch_finders(monkeypatch, merge=[big, small, later])
+        engine.settings.claude_maintenance_payload_max_chars = 6_000
+
+        batches = engine.get_maintenance_batches()
+
+        assert [c["node_a_id"] for c in batches["merge_candidates"]] == [small["node_a"]["id"]]
+        assert set(batches["nodes"]) == {small["node_a"]["id"], small["node_b"]["id"]}
+        assert all(n["complete"] for n in batches["nodes"].values())
+
+    def test_pair_left_out_for_its_size_comes_back_in_the_next_run(self, engine):
+        self._seed_near_duplicates(engine, copies=3)  # three pairs, and the budget holds one
+        engine.settings.claude_maintenance_payload_max_chars = 6_000
+
+        def issued_pairs() -> set[frozenset[str]]:
+            batches = engine.get_maintenance_batches()
+            return {
+                frozenset((c["node_a_id"], c["node_b_id"])) for c in batches["merge_candidates"]
+            }
+
+        seen: set[frozenset[str]] = set()
+        for _ in range(3):
+            pairs = issued_pairs()
+            assert len(pairs) == 1 and not pairs & seen
+            seen |= pairs
+            [(a, b)] = pairs
+            engine.apply_maintenance_results(
+                {"edges": [{"node_a_id": a, "node_b_id": b, "edge_type": "none"}]}
+            )
+        assert issued_pairs() == set()
+
+    @pytest.mark.parametrize("field,length", [("content", 600), ("title", 300), ("space", 100)])
+    def test_cut_field_of_a_link_node_is_flagged_and_marked(
+        self, engine, monkeypatch, field, length
+    ):
+        from ormah.engine.maintenance_budget import CUT_MARKER
+
+        node = dict(_node(), **{field: "z" * length})
+        pair = _pair(a=node)
+        _patch_finders(monkeypatch, link=[pair])
+
+        batches = engine.get_maintenance_batches()
+
+        shown = batches["nodes"][node["id"]]
+        assert shown["complete"] is False
+        assert shown[field].endswith("z" + CUT_MARKER)
+        assert batches["nodes"][pair["node_b"]["id"]]["complete"] is True
+        assert shown[field] in _format(batches)
+
+    def test_link_node_that_is_also_a_merge_source_is_sent_whole(self, engine, monkeypatch):
+        shared = _node(content_len=900)
+        _patch_finders(monkeypatch, link=[_pair(a=shared)], merge=[_pair(a=shared)])
+
+        node = engine.get_maintenance_batches()["nodes"][shared["id"]]
+
+        assert (node["content"], node["complete"]) == (shared["content"], True)
+
+    def test_cut_title_of_a_cluster_node_is_flagged_and_marked(self, engine, monkeypatch):
+        from ormah.engine.maintenance_budget import CUT_MARKER
+
+        _patch_finders(monkeypatch, clusters=[[_node(title_len=300), _node()]])
+
+        cut, whole = engine.get_maintenance_batches()["consolidation_clusters"][0]
+
+        assert cut["title"].endswith(CUT_MARKER)
+        assert (cut["complete"], whole["complete"]) == (False, True)
 
 
 class TestFormattedSizeBound:
@@ -282,8 +399,10 @@ class TestOverheadCalibration:
         batches = {name: [] for name in (*PAIR_BATCHES, "consolidation_clusters")}
         batches[batch] = items
 
+        from ormah.engine.maintenance_budget import fit_to_budget
+
         estimate = self._smallest_budget_that_emits_all(batches)
-        text = _format(dict(batches, summary="x"))
+        text = _format(dict(fit_to_budget(batches, 10**9), summary="x"))
 
         assert len(text[text.index("## "):]) <= estimate
 
@@ -308,7 +427,7 @@ class TestCutPairStaysPending:
         pair = tuple(sorted(ids))
 
         def pairs(batch: list[dict]) -> set[tuple[str, str]]:
-            return {tuple(sorted((c["node_a"]["id"], c["node_b"]["id"]))) for c in batch}
+            return {tuple(sorted((c["node_a_id"], c["node_b_id"]))) for c in batch}
 
         def apply_none(checked: set[tuple[str, str]]) -> None:
             engine.apply_maintenance_results({
@@ -327,8 +446,11 @@ class TestCutPairStaysPending:
         assert pairs(full["merge_candidates"]) == {pair}
 
         # One occurrence with its section header fits; the whole group does not.
-        engine.settings.claude_maintenance_payload_max_chars = 600
+        engine.settings.claude_maintenance_payload_max_chars = 750
         issued = engine.get_maintenance_batches()
         apply_none(set().union(*(pairs(issued[name]) for name in PAIR_BATCHES)))
 
-        assert pair in pairs(_find_merge_candidates(engine, limit=25))
+        assert pair in {
+            tuple(sorted((c["node_a"]["id"], c["node_b"]["id"])))
+            for c in _find_merge_candidates(engine, limit=25)
+        }

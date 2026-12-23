@@ -16,6 +16,7 @@ from mcp.types import TextContent, Tool
 from ormah.adapters.space_detect import detect_space_from_cwd
 from ormah.adapters.tool_schemas import TOOLS
 from ormah.config import settings, uses_env_proxy
+from ormah.engine.maintenance_budget import CUT_MARKER
 
 logger = logging.getLogger(__name__)
 
@@ -136,18 +137,22 @@ def _format_maintenance_batches(batches: dict, job_id: str, expires_at: str | No
     lines.append("")
 
     def _pair_block(prefix: str, i: int, c: dict) -> None:
-        a, b = c["node_a"], c["node_b"]
-        sim = c.get("similarity", 0)
-        score = c.get("score")
-        score_str = f" score={score:.2f}" if score else ""
-        space_str = f"{a.get('space') or 'global'} ↔ {b.get('space') or 'global'}"
-        lines.append(f"[{prefix}{i}] sim={sim:.2f}{score_str} | {space_str}")
-        lines.append(f"  A [{a['type']}] {a['id']}  \"{a['title']}\"")
-        if a.get("content"):
-            lines.append(f"     {a['content'][:300]}")
-        lines.append(f"  B [{b['type']}] {b['id']}  \"{b['title']}\"")
-        if b.get("content"):
-            lines.append(f"     {b['content'][:300]}")
+        lines.append(f"[{prefix}{i}] sim={c.get('similarity', 0):.2f}")
+        lines.append(f"  A {c['node_a_id']}")
+        lines.append(f"  B {c['node_b_id']}")
+        lines.append("")
+
+    # The server owns every cut and marks it; nothing is cut here.
+    nodes = batches.get("nodes", {})
+    if nodes:
+        lines.append(
+            f"## Memories ({len(nodes)})\n"
+            f"The pairs below name these by id. A text that ends with \"{CUT_MARKER}\" is an excerpt.\n"
+        )
+        for n in nodes.values():
+            lines.append(f"[{n['type']}] {n['id']}  \"{n['title']}\" | {n['space'] or 'global'}")
+            if n["content"]:
+                lines.append(f"     {n['content']}")
         lines.append("")
 
     link_candidates = batches.get("link_candidates", [])

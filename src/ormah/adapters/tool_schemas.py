@@ -244,13 +244,15 @@ TOOLS = [
             "  - link_candidates: pairs of memories to classify (supports/part_of/etc./none)\n"
             "  - conflict_candidates: belief pairs to check for contradictions or evolutions\n"
             "  - merge_candidates: near-duplicate pairs to merge\n"
-            "  - consolidation_clusters: groups of similar memories to synthesize into one\n\n"
+            "  - consolidation_clusters: groups of similar memories to synthesize into one\n"
+            "Pairs name their memories by ID; each memory is listed once.\n\n"
             "**Phase 2** — analyze all four batches in-context, then call again with that exact 'job_id' and 'results':\n"
             "  - edges: list of {node_a_id, node_b_id, edge_type, reason} — use 'none' to skip\n"
             "  - merges: list of {keep_id, discard_id, merged_content, merged_title}\n"
             "  - consolidations: list of {node_ids, title, content, type}\n"
             "Use the full node IDs exactly as Phase 1 listed them; a decision naming an ID that "
-            "does not resolve to exactly one memory is not applied.\n\n"
+            "does not resolve to exactly one memory is not applied. A merge keeps keep_id, and is "
+            "refused if a source changed after Phase 1.\n\n"
             "The reservation expires 30 minutes after preparation by default. "
             "A job_id-only call polls that assignment without renewing it. "
             "On busy, stop; another run is underway. On expired/replaced/failed/lost, "
@@ -449,7 +451,8 @@ ADMIN_TOOLS = [
         "name": "undo_merge",
         "description": (
             "Rollback a merge by its full merge ID. "
-            "Restores the removed node with its original edges."
+            "Restores the removed node with its original edges, and the kept node as it was. "
+            "Refused if the kept node was edited after the merge."
         ),
         "parameters": {
             "type": "object",
