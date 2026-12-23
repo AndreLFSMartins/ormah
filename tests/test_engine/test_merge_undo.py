@@ -2048,6 +2048,79 @@ def test_two_merges_that_lost_opposite_connections_add_one(engine):
     assert _supports_added(report) == [(first, keep, other, 0.8)]
 
 
+def _drop_supports(engine, source):
+    """A person removes the supports connections of *source* on purpose."""
+    node = engine.file_store.load(source)
+    node.connections = [c for c in node.connections if c.edge != EdgeType.supports]
+    engine.builder.index_single(engine.file_store.save(node))
+    assert _supports(engine, source) == ([], [])
+
+
+@pytest.mark.parametrize("target_merged", [False, True])
+def test_the_repair_leaves_out_a_connection_removed_after_the_merge_wrote_it(
+    engine, target_merged
+):
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    _merge(engine, keep, gone)
+    if target_merged:
+        _merge(engine, heir, target)
+    assert _supports(engine, keep) == _both((heir if target_merged else target, 0.8))
+    _drop_supports(engine, keep)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == []
+    assert _supports(engine, keep) == ([], [])
+
+
+@pytest.mark.parametrize("target_merged", [False, True])
+def test_the_repair_leaves_out_a_connection_that_a_later_merge_wrote(engine, target_merged):
+    """The first merge left it in the index only, and the second one put it in a file."""
+    keep, middle, gone, target, heir = _nodes(
+        engine, "Keeper", "Middle", "Removed", "Target", "Heir"
+    )
+    _support(engine, gone, target)
+    _old_merge(engine, middle, gone, keeper_snapshot=True)
+    engine.db.conn.execute(
+        "INSERT INTO edges (source_id, target_id, edge_type, weight, created) "
+        "VALUES (?, ?, 'supports', 0.8, '2026-01-01T00:00:00+00:00')", (middle, target),
+    )
+    engine.db.conn.commit()
+    if target_merged:
+        _merge(engine, heir, target)
+    _merge(engine, keep, middle)
+    assert _supports(engine, keep) == _both((heir if target_merged else target, 0.8))
+    _drop_supports(engine, keep)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == []
+    assert _supports(engine, keep) == ([], [])
+
+
+@pytest.mark.parametrize("target_merged", [False, True])
+@pytest.mark.parametrize("keeper_snapshot", [False, True])
+def test_the_repair_recovers_a_written_connection_that_a_later_merge_lost(
+    engine, keeper_snapshot, target_merged
+):
+    keep, middle, gone, target, heir = _nodes(
+        engine, "Keeper", "Middle", "Removed", "Target", "Heir"
+    )
+    _support(engine, gone, target)
+    _merge(engine, middle, gone)
+    if target_merged:
+        _merge(engine, heir, target)
+    second = _old_merge(engine, keep, middle, keeper_snapshot=keeper_snapshot)
+    assert _supports(engine, keep) == ([], [])
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    now = heir if target_merged else target
+    assert _supports_added(report) == [(second, keep, now, 0.8)]
+    assert _supports(engine, keep) == _both((now, 0.8))
+
+
 def test_undo_takes_a_repaired_connection_off_the_keeper(engine):
     keep, gone, target = _nodes(engine, "Keeper", "Removed", "Target")
     _support(engine, gone, target)

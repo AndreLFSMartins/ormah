@@ -1,5 +1,7 @@
 """POST /admin/repair-merged-connections writes only when dry_run=false (#85)."""
 
+import json
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -20,7 +22,7 @@ def client(engine):
 
 @pytest.fixture
 def lost(engine):
-    """A merge whose connection the keeper lost. Returns the keeper and the target."""
+    """A merge made before #85, which lost a connection. Returns the keeper and the target."""
     keep, gone, target = (
         engine.remember(CreateNodeRequest(content=f"The {t}.", title=t))[0]
         for t in ("keeper", "removed", "target")
@@ -30,6 +32,13 @@ def lost(engine):
     node = engine.file_store.load(keep)
     node.connections = []
     engine.builder.index_single(engine.file_store.save(node))
+    row = engine.list_merges(1)[0]
+    merged = {**json.loads(row["kept_node_merged"]), "connections": []}
+    engine.db.conn.execute(
+        "UPDATE merge_history SET kept_node_merged = ? WHERE id = ?",
+        (json.dumps(merged), row["id"]),
+    )
+    engine.db.conn.commit()
     return keep, target
 
 

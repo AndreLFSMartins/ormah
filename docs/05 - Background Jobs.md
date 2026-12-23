@@ -113,7 +113,7 @@ ormah backup create
 curl -fsS -X POST "http://127.0.0.1:<port>/admin/repair-merged-connections?dry_run=false"
 ```
 
-Each entry in `edges` has the merge ID and date, both nodes with their titles, the edge type, weight and reason, and `in_index`. **Read the dry run before the real run.** The repair cannot tell a connection lost by this defect from one that a person removed on purpose, and the real run adds every entry in the list. `in_index: true` means that the edge is still in the index and only its markdown is missing: nobody removed it.
+Each entry in `edges` has the merge ID and date, both nodes with their titles, the edge type, weight and reason, and `in_index`. **Read the dry run before the real run.** For an old merge, the repair cannot tell a connection lost by this defect from one that a person removed on purpose, and the real run adds every entry in the list. A connection that a merge did write to the keeper's file is not in the list: if it is missing now, it was removed on purpose. `in_index: true` means that the edge is still in the index and only its markdown is missing: nobody removed it.
 
 The repair follows a node through later merges to the one that kept it. It skips undone merges, endpoints that no longer exist, and connections that already exist in either direction, so a second run adds nothing. It stops before any write if a file it needs will not parse.
 

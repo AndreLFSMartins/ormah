@@ -3280,7 +3280,8 @@ class MemoryEngine:
         """Give kept nodes the outgoing connections that merges before #85 lost.
 
         Follows chains of merges, skips undone merges and endpoints that no longer exist,
-        and adds nothing that either node's file already declares. An edge that only the
+        and adds nothing that either node's file already declares, or that a merge wrote to
+        the keeper's file: if that is missing now, it was removed on purpose. An edge that only the
         index has is reported with ``in_index``: the next reindex would delete it. A dry
         run writes nothing. A file that will not parse raises `UnresolvedNodeReference`
         before anything is written.
@@ -3307,9 +3308,28 @@ class MemoryEngine:
         def declares(node: MemoryNode, target: MemoryNode, edge: EdgeType) -> bool:
             return any((c.target, c.edge) == (target.id, edge) for c in node.connections)
 
+        def written(position: int, c: Connection) -> bool:
+            """Whether the merge at *position*, or a later one, left *c* in the keeper's file.
+
+            A later merge that lost it again has it in its own removed node.
+            """
+            keeper_id, target_id = rows[position]["kept_node_id"], c.target
+            for merge in rows[position:]:
+                if merge["removed_node_id"] == keeper_id:
+                    keeper_id = merge["kept_node_id"]
+                elif merge["removed_node_id"] == target_id:
+                    target_id = merge["kept_node_id"]
+                if merge["kept_node_id"] == keeper_id and merge["kept_node_merged"]:
+                    if any(
+                        (d["target"], d["edge"]) == (target_id, c.edge.value)
+                        for d in json.loads(merge["kept_node_merged"])["connections"]
+                    ):
+                        return True
+            return False
+
         added: list[dict] = []
         changed: dict[str, MemoryNode] = {}
-        for row in rows:
+        for position, row in enumerate(rows):
             keeper = survivor(row["removed_node_id"])
             if keeper is None or keeper.id == row["removed_node_id"]:
                 continue  # gone, or restored with its own connections
@@ -3333,7 +3353,7 @@ class MemoryEngine:
                         (c.edge.value, keeper.id, target.id, target.id, keeper.id),
                     )
                 }
-                if target.id in indexed_sources:
+                if target.id in indexed_sources or written(position, c):
                     continue
                 # Also makes a second merge that lost the same connection a duplicate.
                 keeper.connections.append(c.model_copy(update={"target": target.id}))
