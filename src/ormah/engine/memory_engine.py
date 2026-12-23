@@ -2560,7 +2560,8 @@ class MemoryEngine:
 
         ``keep_first`` keeps *node_id_a* instead of the better one: the caller already
         chose. The self node is kept in every case. The kept node gets the higher tier of
-        the two, so a memory in use does not leave the whisper through the merge.
+        the two, so a memory in use does not leave the whisper through the merge. It also gets
+        the later ``valid_until`` of the two, where none means no expiry.
 
         When *merged_content* or *merged_title* are provided (typically from an
         LLM-based merge), the kept node's content/title are overwritten so that
@@ -2606,6 +2607,10 @@ class MemoryEngine:
             kept.stability = max(
                 kept.stability, removed.stability or self.settings.fsrs_initial_stability
             )
+
+        # An expired keeper would hide the valid memory it absorbs. Loaded dates carry a timezone.
+        validities = (kept.valid_until, removed.valid_until)
+        kept.valid_until = None if None in validities else max(validities)
 
         # Apply LLM-generated merged content if provided
         if merged_content is not None:
@@ -2947,8 +2952,8 @@ class MemoryEngine:
         Both nodes return to their state before the merge. If the kept node was edited
         since, nothing is undone. A later change of its tier or space is not an edit: it
         stays. An attempt that failed midway can be repeated, unless the removed node that
-        it restored was edited since. A row without a snapshot of the kept node restores
-        the removed node only.
+        it restored was edited since or used by a later merge: undo that merge first. A row
+        without a snapshot of the kept node restores the removed node only.
         """
         merge_id = merge_id.strip() if isinstance(merge_id, str) else ""
         row = self.db.conn.execute(
@@ -2978,7 +2983,10 @@ class MemoryEngine:
             return f"Merge {row['id']} was already undone at {row['undone_at']}."
 
         try:
-            kept_node, problem = self._keeper_before_merge(row)
+            # First: a later merge that used the restored node also looks like an edited keeper.
+            problem = self._later_merge_problem(row, "removed")
+            if problem is None:
+                kept_node, problem = self._keeper_before_merge(row)
             if problem is None:
                 node, problem = self._removed_before_merge(row)
         except UnresolvedNodeReference as exc:
@@ -3058,6 +3066,18 @@ class MemoryEngine:
         title = node.title or node.content[:60]
         return f"Undone merge {row['id']}: restored \"{title}\" ({node.id})"
 
+    def _later_merge_problem(self, row, role: str) -> str | None:
+        """Why undo must wait when a later merge used *row*'s *role* ("kept", "removed") node."""
+        node_id = row[f"{role}_node_id"]
+        later = self.db.conn.execute(
+            "SELECT id FROM merge_history WHERE (kept_node_id = ? OR removed_node_id = ?) "
+            "AND merged_at > ? AND undone_at IS NULL ORDER BY merged_at DESC LIMIT 1",
+            (node_id, node_id, row["merged_at"]),
+        ).fetchone()
+        if later is None:
+            return None
+        return f"merge {later['id']} used the {role} node after it; undo that merge first."
+
     def _keeper_before_merge(self, row) -> tuple[MemoryNode | None, str | None]:
         """The kept node as *row*'s merge found it, or why undo must not restore it.
 
@@ -3069,13 +3089,9 @@ class MemoryEngine:
         kept_id = row["kept_node_id"]
         # A later merge recorded the kept node as this one left it. Restoring it now would
         # make the undo of that later merge look like an overwrite of an edit.
-        later = self.db.conn.execute(
-            "SELECT id FROM merge_history WHERE (kept_node_id = ? OR removed_node_id = ?) "
-            "AND merged_at > ? AND undone_at IS NULL ORDER BY merged_at DESC LIMIT 1",
-            (kept_id, kept_id, row["merged_at"]),
-        ).fetchone()
-        if later is not None:
-            return None, f"merge {later['id']} used the kept node after it; undo that merge first."
+        problem = self._later_merge_problem(row, "kept")
+        if problem is not None:
+            return None, problem
         current_node = self.file_store.resolve(kept_id)
         if current_node is None:
             return None, None

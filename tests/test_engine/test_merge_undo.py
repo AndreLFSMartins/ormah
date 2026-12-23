@@ -1063,6 +1063,79 @@ def test_a_source_of_a_lower_tier_leaves_the_tier_and_clock_of_keep_id(engine):
     assert [after[f] for f in fields] == [before[f] for f in fields]
 
 
+# --- The kept node gets the later validity ---
+
+_PAST = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_FUTURE = datetime(2999, 1, 1, tzinfo=timezone.utc)
+
+
+def _keeper_and_source_valid_until(engine, keep_until, source_until, keep_tier=Tier.working):
+    """Two preferences. The agent keeps the first."""
+    keep, _ = _create_node(
+        engine, title="Keep", content="Prefers tabs.", node_type=NodeType.preference)
+    source, _ = _create_node(
+        engine, title="Source", content="Likes tabs.", node_type=NodeType.preference)
+    _set(engine, keep, tier=keep_tier, valid_until=keep_until)
+    _set(engine, source, tier=Tier.working, valid_until=source_until)
+    return keep, source
+
+
+def test_a_valid_preference_merged_into_an_expired_keep_id_stays_searchable(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST, None, keep_tier=Tier.archival)
+    before = _dump(engine, keep), _dump(engine, source)
+    assert engine.has_searchable_preferences()
+
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+
+    assert engine.has_searchable_preferences()
+    assert engine.file_store.load(keep).valid_until is None
+    _assert_undone(engine, merge_id, keep, source, before)
+    assert engine.file_store.load(keep).valid_until == _PAST
+
+
+@pytest.mark.parametrize("keep_until, source_until, expected", [
+    (_PAST, None, None),
+    (None, _PAST, None),
+    (_PAST, _FUTURE, _FUTURE),
+    (_FUTURE, _PAST, _FUTURE),
+])
+def test_the_kept_node_gets_the_later_validity_at_equal_tiers(
+    engine, keep_until, source_until, expected
+):
+    keep, source = _keeper_and_source_valid_until(engine, keep_until, source_until)
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    assert engine.file_store.load(keep).valid_until == expected
+    row = engine.db.conn.execute(
+        "SELECT valid_until FROM nodes WHERE id = ?", (keep,)
+    ).fetchone()["valid_until"]
+    assert row == (expected and expected.isoformat())
+
+
+def test_the_later_validity_compares_a_date_without_a_timezone(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST.replace(tzinfo=None), _FUTURE)
+    stored = engine.file_store._locate(keep).read_text()
+    assert "2020-01-01T00:00:00" in stored and "2020-01-01T00:00:00Z" not in stored
+
+    engine.execute_merge(keep, source, keep_first=True)
+
+    assert engine.file_store.load(keep).valid_until == _FUTURE
+
+
+def test_undo_refuses_a_validity_set_after_the_merge(engine):
+    keep, source = _keeper_and_source_valid_until(engine, _PAST, None)
+    merge_id = _merge_id(engine.execute_merge(keep, source, keep_first=True))
+    engine.mark_outdated(keep)
+    outdated = engine.file_store.load(keep)
+
+    result = engine.undo_merge(merge_id)
+
+    assert "(valid_until)" in result and "Nothing was undone" in result
+    assert engine.file_store.load(keep) == outdated
+    assert engine.file_store.load(source) is None
+
+
 # --- Undo restores the keeper ---
 
 def _merge_with_content(engine):
@@ -1485,3 +1558,38 @@ def test_a_retry_refuses_when_the_restored_node_cannot_be_read(engine, monkeypat
 
     assert "Nothing was undone" in result
     assert path.read_text().endswith("An edit.")
+
+
+@pytest.mark.parametrize("keeper_snapshot", [True, False])
+@pytest.mark.parametrize("fails_on_keeper", [True, False])
+@pytest.mark.parametrize("later_role", ["removed", "kept"])
+def test_a_retry_waits_for_the_later_merge_that_used_the_restored_node(
+    engine, monkeypatch, later_role, fails_on_keeper, keeper_snapshot
+):
+    """The first attempt restores the removed node, then a later merge uses it."""
+    keep, gone, _, before, first = _merge_with_content(engine)
+    third, _ = _create_node(engine, title="Third", content="A node with no connection.")
+    # The attempt fails with the keeper restored, or before it touched the keeper.
+    _interrupt_undo(engine, monkeypatch, keep if fails_on_keeper else gone, first)
+    if not keeper_snapshot:
+        with engine.db.transaction() as conn:
+            conn.execute(
+                "UPDATE merge_history SET kept_node_snapshot = NULL, kept_node_merged = NULL "
+                "WHERE id = ?", (first,),
+            )
+    pair = (third, gone) if later_role == "removed" else (gone, third)
+    second = _merge_id(engine.execute_merge(*pair, keep_first=True))
+    nodes = [engine.file_store.load(n) for n in (keep, gone, third)]
+
+    refused = engine.undo_merge(first)
+
+    assert f"merge {second} used the removed node after it; undo that merge first." in refused
+    assert "Nothing was undone" in refused
+    assert [engine.file_store.load(n) for n in (keep, gone, third)] == nodes
+    assert {m["id"]: m["undone_at"] for m in engine.list_merges()} == {first: None, second: None}
+
+    assert engine.undo_merge(second).startswith("Undone merge")
+    assert engine.undo_merge(first).startswith("Undone merge")
+    assert _dump(engine, gone) == before[1]
+    if keeper_snapshot:
+        assert _dump(engine, keep) == before[0]
