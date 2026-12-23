@@ -183,8 +183,11 @@ def _assert_invalid_verdict_is_retried(engine, caplog, invalid_response: str):
     llm.assert_called_once()
     # An aborted run also leaves both nodes intact, but skips every remaining pair.
     assert "Duplicate detection failed" not in caplog.text
-    assert engine.file_store.load(id_a).content == "Python is a programming language."
-    assert engine.file_store.load(id_b).content == "Python is a popular programming language."
+    node_a, node_b = engine.file_store.load(id_a), engine.file_store.load(id_b)
+    assert (node_a.title, node_a.content) == ("Python language", "Python is a programming language.")
+    assert (node_b.title, node_b.content) == (
+        "Python lang", "Python is a popular programming language."
+    )
     assert engine.db.conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
 
     with patch(_LLM_PATCH, return_value=json.dumps(_VALID_VERDICT)):
@@ -214,3 +217,74 @@ def test_duplicate_verdict_with_no_other_key_does_not_merge(engine, caplog):
 @pytest.mark.parametrize("response", ['["is_duplicate"]', '"is_duplicate"'])
 def test_non_object_verdict_does_not_merge(engine, caplog, response):
     _assert_invalid_verdict_is_retried(engine, caplog, response)
+
+
+_YES = json.dumps(_VALID_VERDICT)
+_NO = json.dumps({"is_duplicate": False})
+
+
+def test_verdict_repeating_a_key_does_not_merge(engine, caplog):
+    _assert_invalid_verdict_is_retried(engine, caplog, _NO[:-1] + ", " + _YES[1:])
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        f"[{_YES}",
+        f"{_YES} {_NO}",
+        f'{{"verdict": {_YES}',
+        f"```json\n{_YES}\n```\n```json\n{_NO}\n```",
+    ],
+    ids=["truncated-array", "two-objects", "truncated-outer-object", "two-fences"],
+)
+def test_verdict_with_brackets_outside_it_does_not_merge(engine, caplog, response):
+    _assert_invalid_verdict_is_retried(engine, caplog, response)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        f"```json\n{_YES}\n```\nFinal answer:\n```json\nfalse\n```",
+        f"{_YES}\nfalse",
+    ],
+    ids=["two-fences", "bare-then-bare"],
+)
+def test_verdict_followed_by_a_scalar_json_value_does_not_merge(engine, caplog, response):
+    _assert_invalid_verdict_is_retried(engine, caplog, response)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"final_answer": {"is_duplicate": False}}, {"steps": [{"answer": {"is_duplicate": False}}]}],
+    ids=["nested-object", "nested-in-array"],
+)
+def test_verdict_nesting_another_verdict_does_not_merge(engine, caplog, extra):
+    _assert_invalid_verdict_is_retried(engine, caplog, json.dumps({**_VALID_VERDICT, **extra}))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"is_duplicate ": False}, {"final_answer": False}, {"confidence": float("nan")}],
+    ids=["padded-key", "other-answer", "nan"],
+)
+def test_approval_with_a_key_the_prompt_does_not_ask_for_does_not_merge(engine, caplog, extra):
+    _assert_invalid_verdict_is_retried(engine, caplog, json.dumps({**_VALID_VERDICT, **extra}))
+
+
+@pytest.mark.parametrize("template", ["%s", "```json\n%s\n```", "Here is my verdict:\n%s\nDone."])
+def test_single_verdict_merges(engine, template):
+    """Brackets inside the verdict's own text do not count as outside it."""
+    from ormah.background.duplicate_merger import run_duplicate_detection
+
+    id_a, id_b = _create_pair(engine)
+    engine.settings.auto_merge_threshold = 0.0
+    engine.settings.llm_provider = "ollama"
+    _reset_adapter()
+    content = "Python is a language with [lists] and {dicts}."
+    response = template % json.dumps({**_VALID_VERDICT, "merged_content": content})
+
+    with patch(_LLM_PATCH, return_value=response):
+        run_duplicate_detection(engine)
+
+    remaining = [n for n in (engine.file_store.load(id_a), engine.file_store.load(id_b)) if n]
+    assert [n.content for n in remaining] == [content]
