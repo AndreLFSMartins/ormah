@@ -104,6 +104,8 @@ or POST `{"job_id": "<receipt>"}`, until `awaiting_results` returns `batches` an
 `node_a_id` and `node_b_id`. A memory of a conflict or merge pair carries its full
 content; if the pair does not fit the budget, it stays out of the run. A memory that only
 link pairs use can be cut: then `complete` is false and the cut text ends with ` … [cut]`.
+Each also carries `valid_until` (null when it does not expire) for the check in Phase 2; the
+MCP text does not show it.
 
 Only analysis expires: its monotonic deadline starts when preparation finishes,
 30 minutes by default (`ORMAH_MAINTENANCE_TIMEOUT_MINUTES`, positive integer).
@@ -127,7 +129,7 @@ what the job issued: an edge needs a link or conflict pair (or a merge pair, wit
 `none`), a merge needs a merge pair, and a consolidation needs nodes of one cluster.
 A merge is also refused when `merged_content` is empty, is `placeholder`, or is
 shorter than the shorter source, when a source was not shown in full, or when its title,
-content, type or space changed after Phase 1. A refused merge counts in `refused_merges`
+content, type, space or `valid_until` changed after Phase 1. A refused merge counts in `refused_merges`
 and leaves no verdict, not even from an edge of the same submission, so the pair comes
 back in a later run. An applied merge keeps the
 node named in `keep_id`, with the higher tier of the two. An exception while applying an item is listed the

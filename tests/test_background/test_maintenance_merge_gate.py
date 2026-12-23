@@ -9,6 +9,7 @@ survivor's body became the literal "placeholder".
 from __future__ import annotations
 
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -41,7 +42,8 @@ def _shown(engine, node_id: str) -> dict:
     """The node as Phase 1 shows it when it cuts nothing."""
     node = engine.file_store.load(node_id)
     return {"id": node_id, "title": node.title, "type": node.type.value,
-            "space": node.space or "", "content": node.content, "complete": True}
+            "space": node.space or "", "content": node.content, "complete": True,
+            "valid_until": node.valid_until.isoformat() if node.valid_until else None}
 
 
 def _issued(engine, *merge_pairs: tuple[str, str], cluster: tuple[str, ...] = ()) -> dict:
@@ -54,6 +56,17 @@ def _issued(engine, *merge_pairs: tuple[str, str], cluster: tuple[str, ...] = ()
         "nodes": {n: _shown(engine, n) for pair in merge_pairs for n in pair},
         "consolidation_clusters": [[_shown(engine, n) for n in cluster]] if cluster else [],
     }
+
+
+EXPIRY = datetime(2031, 5, 1, 12, tzinfo=timezone.utc)
+
+
+def _remove_expiry(engine, node_id: str) -> None:
+    """Edit the file and rebuild the index: no request sets valid_until back to none."""
+    node = engine.file_store.load(node_id)
+    node.valid_until = None
+    engine.file_store.save(node)
+    engine.rebuild_index()
 
 
 def _state(engine, node_id: str) -> tuple[str, str] | None:
@@ -289,6 +302,55 @@ class TestMergeSourcesMatchPhase1:
             engine, counts, pair, before, f"{pair[position]} changed after Phase 1 ({field})"
         )
 
+    @pytest.mark.parametrize("position", [0, 1])
+    def test_a_source_invalidated_after_phase1_is_refused(self, engine, three, position):
+        """The merge would clear the date: the later validity of the two is no expiry."""
+        pair = three[:2]
+        issued = _issued(engine, pair)
+        engine.mark_outdated(pair[position])
+        before = [engine.file_store.load(n) for n in pair]
+        assert before[position].valid_until is not None
+
+        counts = self._submit(engine, *pair, issued)
+
+        self._assert_refused(
+            engine, counts, pair, before, f"{pair[position]} changed after Phase 1 (valid_until)"
+        )
+
+    @pytest.mark.parametrize("position", [0, 1])
+    def test_a_source_whose_expiry_was_removed_after_phase1_is_refused(
+        self, engine, three, position
+    ):
+        pair = three[:2]
+        engine.update_node(pair[position], UpdateNodeRequest(valid_until=EXPIRY))
+        issued = _issued(engine, pair)
+        _remove_expiry(engine, pair[position])
+        before = [engine.file_store.load(n) for n in pair]
+        assert before[position].valid_until is None
+
+        counts = self._submit(engine, *pair, issued)
+
+        self._assert_refused(
+            engine, counts, pair, before, f"{pair[position]} changed after Phase 1 (valid_until)"
+        )
+
+    @pytest.mark.parametrize("spelling", [
+        "2031-05-01T12:00:00+00:00",
+        "2031-05-01T12:00:00Z",
+        "2031-05-01T12:00:00.000000+00:00",
+        "2031-05-01T09:00:00-03:00",
+        "2031-05-01T12:00:00",
+    ])
+    def test_the_same_expiry_in_another_format_is_not_a_change(self, engine, three, spelling):
+        pair = three[:2]
+        engine.update_node(pair[0], UpdateNodeRequest(valid_until=EXPIRY))
+        issued = _issued(engine, pair)
+        issued["nodes"][pair[0]]["valid_until"] = spelling
+
+        counts = self._submit(engine, *pair, issued)
+
+        assert (counts["merges"], counts["refused_merges"], counts["errors"]) == (1, 0, [])
+
     def test_a_source_not_shown_in_full_is_refused(self, engine, three):
         pair = three[:2]
         issued = _issued(engine, pair)
@@ -472,3 +534,70 @@ def test_phase2_applies_an_issued_merge_only_while_its_sources_are_unchanged(
 
     summary = manager.get_status(grant["job_id"])["apply_summary"]
     assert (summary["merges"], summary["refused_merges"]) == ((0, 1) if edited else (1, 0))
+
+
+def _run_real_phases(engine, keep: str, other: str, between) -> dict:
+    """Phase 1 with the real finder, then *between*, then Phase 2 with one merge of the pair."""
+    manager = _ObservedManager(engine)
+    grant = manager.start_phase1()
+    assert manager.prepared.wait(30)
+    batches = manager.get_status(grant["job_id"])["batches"]
+    assert {keep, other} in [{c["node_a_id"], c["node_b_id"]} for c in batches["merge_candidates"]]
+    between()
+    manager.submit_results(
+        {"merges": [{"keep_id": keep, "discard_id": other, "merged_content": GOOD_CONTENT}]},
+        job_id=grant["job_id"],
+    )
+    assert manager.finished.wait(30)
+    return manager.get_status(grant["job_id"])["apply_summary"]
+
+
+class TestExpiryAcrossTheRealPhases:
+    """Nothing is patched: the finder, the index rows, the job's batches and the files are real."""
+
+    @pytest.fixture
+    def pair(self, engine) -> list[str]:
+        body = "The nightly export job writes one compressed archive per day to the shared bucket"
+        return _seed(engine, f"{body}.", f"{body} too.")
+
+    @pytest.mark.parametrize("position", [0, 1])
+    @pytest.mark.parametrize("expiry,change", [
+        (None, "invalidate"), (EXPIRY, "invalidate"), (EXPIRY, "remove"),
+    ])
+    def test_a_changed_expiry_is_refused(self, engine, pair, position, expiry, change):
+        changed = pair[position]
+        if expiry is not None:
+            engine.update_node(changed, UpdateNodeRequest(valid_until=expiry))
+        before = []
+
+        def between():
+            if change == "invalidate":
+                engine.mark_outdated(changed)
+            else:
+                _remove_expiry(engine, changed)
+            before.extend(engine.file_store.load(n) for n in pair)
+
+        summary = _run_real_phases(engine, *pair, between)
+
+        assert (summary["merges"], summary["refused_merges"]) == (0, 1)
+        assert [e["reason"] for e in summary["errors"]] == [
+            f"{changed} changed after Phase 1 (valid_until)"
+        ]
+        assert [engine.file_store.load(n) for n in pair] == before
+        assert engine.db.conn.execute("SELECT COUNT(*) FROM auto_link_checked").fetchone()[0] == 0
+
+    @pytest.mark.parametrize("expiry", [
+        EXPIRY,
+        EXPIRY.replace(microsecond=120),
+        EXPIRY.replace(tzinfo=None),
+        EXPIRY.astimezone(timezone(timedelta(hours=-3))),
+    ])
+    def test_an_expiry_from_before_phase1_that_did_not_change_is_applied(
+        self, engine, pair, expiry
+    ):
+        for node_id in pair:
+            engine.update_node(node_id, UpdateNodeRequest(valid_until=expiry))
+
+        summary = _run_real_phases(engine, *pair, lambda: None)
+
+        assert (summary["merges"], summary["refused_merges"], summary["errors"]) == (1, 0, [])

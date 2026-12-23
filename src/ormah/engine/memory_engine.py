@@ -58,7 +58,7 @@ from ormah.models.node import (
     normalize_space,
 )
 from ormah.store.file_store import FileStore, UnresolvedNodeReference
-from ormah.store.markdown import parse_node, serialize_node
+from ormah.store.markdown import _parse_dt, parse_node, serialize_node
 from ormah.text.tokens import STOP_WORDS
 
 logger = logging.getLogger(__name__)
@@ -3247,7 +3247,8 @@ class MemoryEngine:
         later run, and the summary counts only the emitted candidates.
 
         The pairs name their memories by id; ``nodes`` holds each of those memories
-        once, whole for a conflict or merge pair. Phase 2 checks a merge against it.
+        once, whole for a conflict or merge pair, with its ``valid_until``. Phase 2 checks
+        a merge against it.
         """
         from ormah.background.auto_linker import _find_link_candidates
         from ormah.background.conflict_detector import _find_conflict_candidates
@@ -3331,6 +3332,12 @@ class MemoryEngine:
             },
             self.settings.claude_maintenance_payload_max_chars,
         )
+        # Read here, not in each finder, so no pair can reach Phase 2 without it.
+        for node_id, node in batches["nodes"].items():
+            row = self.db.conn.execute(
+                "SELECT valid_until FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            node["valid_until"] = row["valid_until"] if row else None
 
         labels = (
             ("link_candidates", "link candidates"),
@@ -3575,6 +3582,10 @@ class MemoryEngine:
                 return f"{node_id} has no file"
             current = evidence_node(node.model_dump(mode="json"))
             changed = [f for f, value in current.items() if value != shown[f]]
+            # The index and the file can spell one instant in two ways.
+            shown_expiry = shown["valid_until"] and _parse_dt(shown["valid_until"])
+            if node.valid_until != shown_expiry:
+                changed.append("valid_until")
             if changed:
                 return f"{node_id} changed after Phase 1 ({', '.join(changed)})"
         return None

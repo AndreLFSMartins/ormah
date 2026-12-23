@@ -673,7 +673,8 @@ def _issued(engine, *clusters: list[str], link=(), conflict=(), merge=()) -> dic
     def node(nid: str) -> dict:
         n = engine.file_store.load(nid)
         return {"id": nid, "title": n.title, "type": n.type.value, "space": n.space or "",
-                "content": n.content, "complete": True}
+                "content": n.content, "complete": True,
+                "valid_until": n.valid_until.isoformat() if n.valid_until else None}
 
     def candidates(pairs) -> list[dict]:
         return [{"node_a_id": a, "node_b_id": b, "similarity": 0.9} for a, b in pairs]

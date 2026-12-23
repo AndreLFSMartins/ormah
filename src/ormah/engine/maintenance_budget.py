@@ -68,7 +68,10 @@ def cut_utf16(text: str, limit: int) -> str:
 
 
 def evidence_node(node: dict) -> dict:
-    """The fields of a memory that Phase 1 shows and Phase 2 compares, uncut."""
+    """The fields of a memory that Phase 1 shows and Phase 2 compares, uncut.
+
+    Phase 2 also compares ``valid_until``, which the agent text does not show.
+    """
     return {
         "id": node.get("id", ""),
         "title": node.get("title") or "",
