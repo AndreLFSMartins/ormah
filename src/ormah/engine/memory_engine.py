@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from functools import wraps
 import logging
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -2955,11 +2956,18 @@ class MemoryEngine:
                 neighbor.touch_updated()
                 self.file_store.save(neighbor)
 
-        # After the files, so it never claims a rewrite that a crash prevented.
-        with self.db.transaction() as conn:
-            conn.execute(
-                "UPDATE merge_history SET neighbour_connections = ? WHERE id = ?",
-                (json.dumps(neighbour_connections), merge_id),
+        # After the files, so it never claims a rewrite that a crash prevented. The merge is
+        # already committed and undo works without the record, so a failure must not stop it.
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE merge_history SET neighbour_connections = ? WHERE id = ?",
+                    (json.dumps(neighbour_connections), merge_id),
+                )
+        except sqlite3.Error:
+            # With the traceback: on a locked database the rollback error hides the cause.
+            logger.warning(
+                "Failed to record the neighbour connections of merge %s", merge_id, exc_info=True
             )
 
         # The markdown side of the kept node's dropped label, or a rebuild restores the edge.

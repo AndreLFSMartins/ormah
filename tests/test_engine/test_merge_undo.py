@@ -2051,6 +2051,61 @@ def test_undo_after_a_later_merge_without_a_neighbour_record(engine, own_connect
     assert _supports(engine, keep) == (_both((heir, 0.8)) if own_connection else ([], []))
 
 
+def _merge_with_a_failed_neighbour_record(engine, keep, gone):
+    engine.db.conn.execute(
+        "CREATE TRIGGER fail_record BEFORE UPDATE OF neighbour_connections ON merge_history "
+        "BEGIN SELECT RAISE(ABORT, 'record failed'); END"
+    )
+    try:
+        merge_id = _merge(engine, keep, gone)
+    finally:
+        engine.db.conn.execute("DROP TRIGGER fail_record")
+    assert engine.list_merges(1)[0]["neighbour_connections"] is None
+    return merge_id
+
+
+def test_a_merge_finishes_when_its_neighbour_record_fails(engine, caplog):
+    keep, gone, own, target, neighbour = _nodes(
+        engine, "Keeper", "Removed", "Own", "Target", "Neighbour"
+    )
+    _support(engine, keep, own, 0.9)
+    _support(engine, gone, target)
+    _support(engine, neighbour, gone, 0.7)
+    before = _dump(engine, keep), _dump(engine, gone)
+
+    merge_id = _merge_with_a_failed_neighbour_record(engine, keep, gone)
+
+    assert [m["id"] for m in engine.list_merges()] == [merge_id]
+    assert engine.file_store.load(gone) is None
+    assert _supports(engine, keep) == _both((own, 0.9), (target, 0.8))
+    assert _supports(engine, neighbour) == _both((keep, 0.7))
+    assert any(merge_id in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+
+    _assert_undone(engine, merge_id, keep, gone, before)
+    assert _supports(engine, keep) == _both((own, 0.9))
+    assert _supports(engine, gone) == _both((target, 0.8))
+
+
+@pytest.mark.parametrize("undo_later_first", [False, True])
+def test_undo_drops_a_copy_that_a_later_merge_retargeted_when_its_record_failed(
+    engine, undo_later_first
+):
+    keep, gone, target, heir, own = _nodes(
+        engine, "Keeper", "Removed", "Target", "Heir", "Own"
+    )
+    _support(engine, keep, own, 0.9)
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    later = _merge_with_a_failed_neighbour_record(engine, heir, target)
+    assert _supports(engine, keep) == _both((own, 0.9), (heir, 0.8))
+    if undo_later_first:
+        assert engine.undo_merge(later).startswith("Undone merge")
+
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+
+    assert _supports(engine, keep) == _both((own, 0.9))
+
+
 def test_a_failed_merge_leaves_the_keeper_its_original_connections(engine):
     keep, gone, own, target = _nodes(engine, "Keeper", "Removed", "Own", "Target")
     _support(engine, keep, own, 0.9)

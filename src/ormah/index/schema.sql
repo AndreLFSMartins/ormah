@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS merge_history (
                                            -- execute_merge found in the neighbours' files
                                            -- (source_id, connection, retargeted; false when it
                                            -- dropped the connection as a duplicate). NULL for rows
-                                           -- written before this column existed
+                                           -- written before this column existed, or when this
+                                           -- write failed
     merged_at TEXT NOT NULL,
     undone_at TEXT                        -- NULL until rollback
 );
