@@ -496,3 +496,18 @@ def test_single_payload_returns_every_verdict(template):
     verdicts = [{"pair_id": i, "reason": "uses [lists] and {dicts}"} for i in range(2)]
     out = pair_batch.parse_batch_verdicts(template % json.dumps({"verdicts": verdicts}), {0, 1})
     assert out == {0: verdicts[0], 1: verdicts[1]}
+
+
+@pytest.mark.parametrize("text_id", ["0", " 0 "])
+@pytest.mark.parametrize("text_first", [False, True])
+def test_pair_answered_under_an_integer_and_a_text_id_is_ambiguous(caplog, text_id, text_first):
+    answers = [{"pair_id": 0, "is_duplicate": True}, {"pair_id": text_id, "is_duplicate": False}]
+    if text_first:
+        answers.reverse()
+    kept = {"pair_id": 1, "is_duplicate": True}
+
+    with caplog.at_level("WARNING", logger=pair_batch.__name__):
+        out = pair_batch.parse_batch_verdicts(json.dumps({"verdicts": [*answers, kept]}), {0, 1})
+
+    assert out == {1: kept}
+    assert any("discarded ambiguous duplicate pair_id" in message for message in caplog.messages)

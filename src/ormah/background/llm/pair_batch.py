@@ -98,6 +98,12 @@ def parse_batch_verdicts(
         else:
             discarded_ids.append(pair_id)
 
+    # "0" beside 0 is a second answer for the same pair, so neither can be trusted
+    text_ids = {pair_id.strip() for pair_id in discarded_ids if isinstance(pair_id, str)}
+    for pair_id in [i for i in out if str(i) in text_ids]:
+        out.pop(pair_id)
+        duplicate_ids.add(pair_id)
+
     expected = sorted(valid_ids)
     if valid_ids and not out:
         logger.warning(
