@@ -2272,6 +2272,60 @@ def test_the_repair_recovers_a_written_connection_that_a_later_merge_lost(
     assert _supports(engine, keep) == _both((now, 0.8))
 
 
+@pytest.mark.parametrize("target_merged", ["never", "before the repair", "after the repair"])
+@pytest.mark.parametrize("keeper_snapshot", [False, True])
+def test_the_repair_leaves_out_a_connection_removed_after_a_repair_wrote_it(
+    engine, keeper_snapshot, target_merged
+):
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    _old_merge(engine, keep, gone, keeper_snapshot=keeper_snapshot)
+    if target_merged == "before the repair":
+        _merge(engine, heir, target)
+    engine.repair_merged_connections(dry_run=False)
+    if target_merged == "after the repair":
+        _merge(engine, heir, target)
+    now = target if target_merged == "never" else heir
+    assert _supports(engine, keep) == _both((now, 0.8))
+    _drop_supports(engine, keep)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == []
+    assert _supports(engine, keep) == ([], [])
+
+
+@pytest.mark.parametrize("opposite", [False, True])
+def test_the_repair_leaves_out_a_removed_connection_that_two_merges_had_lost(engine, opposite):
+    """The repair wrote it once, for the first merge. It stands for the second one too."""
+    keep, gone, other, second = _nodes(engine, "Keeper", "Removed", "Other", "Second removed")
+    _support(engine, gone, other)
+    _support(engine, second, keep if opposite else other)
+    _old_merge(engine, keep, gone)
+    _old_merge(engine, other if opposite else keep, second)
+    engine.repair_merged_connections(dry_run=False)
+    assert _supports(engine, keep) == _both((other, 0.8))
+    _drop_supports(engine, keep)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == []
+    assert _supports(engine, keep) == ([], [])
+
+
+def test_the_repair_recovers_a_repaired_connection_that_a_later_merge_lost(engine):
+    keep, middle, gone, target = _nodes(engine, "Keeper", "Middle", "Removed", "Target")
+    _support(engine, gone, target)
+    _old_merge(engine, middle, gone)
+    engine.repair_merged_connections(dry_run=False)
+    second = _old_merge(engine, keep, middle)
+    assert _supports(engine, keep) == ([], [])
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == [(second, keep, target, 0.8)]
+
+
 def test_undo_takes_a_repaired_connection_off_the_keeper(engine):
     keep, gone, target = _nodes(engine, "Keeper", "Removed", "Target")
     _support(engine, gone, target)

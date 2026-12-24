@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS consolidation_checked (
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    operation TEXT NOT NULL,        -- 'delete', 'update', 'mark_outdated'
+    operation TEXT NOT NULL,        -- 'delete', 'update', 'mark_outdated',
+                                    -- 'repair_merged_connection' (the repair reads it back)
     node_id TEXT NOT NULL,
     node_snapshot TEXT,             -- full node JSON before the operation
     detail TEXT,                    -- operation-specific context

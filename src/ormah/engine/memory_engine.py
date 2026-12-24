@@ -3355,11 +3355,11 @@ class MemoryEngine:
         """Give kept nodes the outgoing connections that merges before #85 lost.
 
         Follows chains of merges, skips undone merges and endpoints that no longer exist,
-        and adds nothing that either node's file already declares, or that a merge wrote to
-        the keeper's file: if that is missing now, it was removed on purpose. An edge that only the
-        index has is reported with ``in_index``: the next reindex would delete it. A dry
-        run writes nothing. A file that will not parse raises `UnresolvedNodeReference`
-        before anything is written.
+        and adds nothing that either node's file already declares, or that a merge or an
+        earlier repair wrote to the keeper's file: if that is missing now, it was removed on
+        purpose. An edge that only the index has is reported with ``in_index``: the next
+        reindex would delete it. A dry run writes nothing. A file that will not parse raises
+        `UnresolvedNodeReference` before anything is written.
         """
         conn = self.db.conn
         rows = conn.execute(
@@ -3402,9 +3402,23 @@ class MemoryEngine:
                         return True
             return False
 
+        # When an earlier repair wrote each connection, by the nodes that its ends are now. Undo
+        # of the merge that brought it to the keeper takes it off again, so that one is void.
+        repaired_at: dict[tuple[str, str, str], str] = {}
+        applied = {r["id"] for r in rows}
+        for entry in conn.execute(
+            "SELECT node_id, detail, performed_at FROM audit_log "
+            "WHERE operation = 'repair_merged_connection' ORDER BY id"
+        ).fetchall():
+            detail = json.loads(entry["detail"])
+            source, target = survivor(entry["node_id"]), survivor(detail["target_id"])
+            if detail["merge_id"] in applied and source and target:
+                for ends in ((source.id, target.id), (target.id, source.id)):
+                    repaired_at[(*ends, detail["edge_type"])] = entry["performed_at"]
+
         added: list[dict] = []
         changed: dict[str, MemoryNode] = {}
-        given: list[tuple[str, Connection]] = []
+        given: list[tuple[str, str, Connection]] = []
         for position, row in enumerate(rows):
             keeper = survivor(row["removed_node_id"])
             if keeper is None or keeper.id == row["removed_node_id"]:
@@ -3435,6 +3449,9 @@ class MemoryEngine:
                 }
                 if target.id in indexed_sources or written(position, c):
                     continue
+                # Only for a merge before that repair: a later one can lose it again.
+                if repaired_at.get((keeper.id, target.id, c.edge.value), "") > row["merged_at"]:
+                    continue
                 # Also makes a second merge that lost the same connection a duplicate.
                 repaired = c.model_copy(update={"target": target.id})
                 keeper.connections.append(repaired)
@@ -3442,7 +3459,7 @@ class MemoryEngine:
                 into_keeper = merge_of[row["removed_node_id"]]
                 while into_keeper["kept_node_id"] != keeper.id:
                     into_keeper = merge_of[into_keeper["kept_node_id"]]
-                given.append((into_keeper["id"], repaired))
+                given.append((into_keeper["id"], keeper.id, repaired))
                 added.append({
                     "merge_id": row["id"],
                     "merged_at": row["merged_at"],
@@ -3462,7 +3479,16 @@ class MemoryEngine:
                 self.builder.index_single(self.file_store.save(node))
             # The undo of the merge that brought them to the keeper takes them off again.
             with self.db.transaction() as tx:
-                for merge_id, c in given:
+                for merge_id, keeper_id, c in given:
+                    tx.execute(
+                        "INSERT INTO audit_log (operation, node_id, detail, performed_at) "
+                        "VALUES ('repair_merged_connection', ?, ?, ?)",
+                        (keeper_id, json.dumps({
+                            "merge_id": merge_id,
+                            "target_id": c.target,
+                            "edge_type": c.edge.value,
+                        }), datetime.now(timezone.utc).isoformat()),
+                    )
                     tx.execute(
                         "UPDATE merge_history SET kept_node_merged = "
                         "json_insert(kept_node_merged, '$.connections[#]', json(?)) "
