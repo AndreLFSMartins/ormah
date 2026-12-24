@@ -1036,6 +1036,7 @@ def test_non_object_verdict_does_not_merge(engine, caplog, response):
     {**_VALID_VERDICT, "is_duplicate": "false"},
     {**_VALID_VERDICT, "merged_content": None},
     {"is_duplicate": True},
+    {**_VALID_VERDICT, "final_answer": False},
 ])
 def test_batched_invalid_verdict_does_not_merge_and_parks_the_watermark(engine, invalid):
     """The batched path never calls ``_llm_check_duplicate``, so the run checks its verdicts."""
@@ -1140,8 +1141,13 @@ def test_verdict_nesting_another_verdict_does_not_merge(engine, caplog, extra):
 
 @pytest.mark.parametrize(
     "extra",
-    [{"is_duplicate ": False}, {"final_answer": False}, {"confidence": float("nan")}],
-    ids=["padded-key", "other-answer", "nan"],
+    [
+        {"is_duplicate ": False},
+        {"final_answer": False},
+        {"confidence": float("nan")},
+        {"pair_id": {"is_duplicate": False}},
+    ],
+    ids=["padded-key", "other-answer", "nan", "pair-id-outside-a-batch"],
 )
 def test_approval_with_a_key_the_prompt_does_not_ask_for_does_not_merge(engine, caplog, extra):
     _assert_invalid_verdict_is_retried(engine, caplog, json.dumps({**_VALID_VERDICT, **extra}))

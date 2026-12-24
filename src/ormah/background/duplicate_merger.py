@@ -121,15 +121,14 @@ def _is_valid_verdict(result) -> bool:
     """True when *result* has the shape the prompt asks for.
 
     A merge deletes a node, so approving one takes a literal ``true``, every text field and no
-    other key: an extra one may carry a second, contradictory answer. ``pair_id`` is the one
-    exception, because the batched prompt asks for it.
+    other key: an extra one may carry a second, contradictory answer.
     """
     if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
         return False
     if not result["is_duplicate"]:
         return True
     text_keys = {"merged_title", "merged_content", "reason"}
-    if result.keys() - {"pair_id"} != {"is_duplicate", *text_keys}:
+    if result.keys() != {"is_duplicate", *text_keys}:
         return False
     return all(isinstance(result[key], str) and result[key].strip() for key in text_keys)
 
@@ -442,6 +441,9 @@ def run_duplicate_detection(engine, epoch: int) -> dict | None:
             )
             for pair, llm_result in zip(window, verdicts):
                 pairs_attempted += 1
+                if llm_result is not None:
+                    # only a batched verdict still has it, matched to its pair by pair_batch
+                    llm_result = {k: v for k, v in llm_result.items() if k != "pair_id"}
                 # LLM unavailable, or a batched verdict in the wrong shape — the next run retries
                 if not _is_valid_verdict(llm_result):
                     failed_seed_seqs.add(pair["seed_seq"])

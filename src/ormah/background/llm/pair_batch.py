@@ -72,7 +72,8 @@ def parse_batch_verdicts(
         data = parse_single_json(raw)
     except (TypeError, ValueError):
         return None
-    verdicts = data.get("verdicts") if isinstance(data, dict) else None
+    # any key beside "verdicts" may carry a second, contradictory answer
+    verdicts = data["verdicts"] if isinstance(data, dict) and data.keys() == {"verdicts"} else None
     if not isinstance(verdicts, list):
         return None
     out: dict[int, dict] = {}

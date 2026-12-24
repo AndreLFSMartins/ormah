@@ -479,6 +479,7 @@ AMBIGUOUS_REPLIES = {
     "truncated-outer-object": f'{{"result": {_YES}',
     "two-fences": f"```json\n{_YES}\n```\n```json\n{_NO}\n```",
     "scalar-after-payload": f"{_YES}\nfalse",
+    "second-answer-inside-the-payload": f'{_YES[:-1]}, "final_answer": {_NO}}}',
 }
 
 
