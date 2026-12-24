@@ -2337,6 +2337,67 @@ def test_undo_takes_a_repaired_connection_off_the_keeper(engine):
     _assert_undone(engine, merge_id, keep, gone, before)
 
 
+@pytest.mark.parametrize("step", ["history_row", "index_single"])
+def test_undo_takes_off_a_connection_repaired_by_the_retry_of_a_failed_repair(
+    engine, monkeypatch, step
+):
+    keep, gone, target = _nodes(engine, "Keeper", "Removed", "Target")
+    _support(engine, gone, target)
+    before = _dump(engine, keep), _dump(engine, gone)
+    merge_id = _old_merge(engine, keep, gone, keeper_snapshot=True)
+
+    with monkeypatch.context() as patch:
+        if step == "index_single":
+            patch.setattr(engine.builder, "index_single", _raise_merge_error)
+        else:
+            engine.db.conn.execute(
+                "CREATE TRIGGER fail_history BEFORE UPDATE OF kept_node_merged ON merge_history "
+                "BEGIN SELECT RAISE(ABORT, 'merge step failed'); END"
+            )
+        with pytest.raises((OSError, sqlite3.IntegrityError), match="merge step failed"):
+            engine.repair_merged_connections(dry_run=False)
+    engine.db.conn.execute("DROP TRIGGER IF EXISTS fail_history")
+    failed = _supports(engine, keep)
+
+    retry = engine.repair_merged_connections(dry_run=False)
+
+    _assert_undone(engine, merge_id, keep, gone, before)
+    assert failed == ([], [])
+    assert _supports_added(retry) == [(merge_id, keep, target, 0.8)]
+
+
+def test_undo_takes_off_what_a_repair_wrote_before_and_after_a_failed_save(engine, monkeypatch):
+    first, gone, second, other, target = _nodes(
+        engine, "First", "Removed", "Second", "Other", "Target"
+    )
+    _support(engine, gone, target)
+    _support(engine, other, target, 0.6)
+    first_merge = _old_merge(engine, first, gone, keeper_snapshot=True)
+    second_merge = _old_merge(engine, second, other, keeper_snapshot=True)
+    save = engine.file_store.save
+
+    def fail_on_the_second(node):
+        if node.id == second:
+            raise OSError("save failed")
+        return save(node)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.file_store, "save", fail_on_the_second)
+        with pytest.raises(OSError, match="save failed"):
+            engine.repair_merged_connections(dry_run=False)
+    assert _supports(engine, first) == _both((target, 0.8))
+    assert _supports(engine, second) == ([], [])
+
+    retry = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(retry) == [(second_merge, second, target, 0.6)]
+    assert _supports(engine, second) == _both((target, 0.6))
+    engine.undo_merge(second_merge)
+    engine.undo_merge(first_merge)
+    assert _supports(engine, second) == ([], [])
+    assert _supports(engine, first) == ([], [])
+
+
 @pytest.mark.parametrize("keeper_snapshot", [False, True])
 def test_undo_takes_off_a_connection_repaired_from_an_earlier_merge_of_the_chain(
     engine, keeper_snapshot

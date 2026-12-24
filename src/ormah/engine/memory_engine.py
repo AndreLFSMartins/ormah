@@ -3023,7 +3023,7 @@ class MemoryEngine:
 
     @contextmanager
     def _keeper_restored_on_error(self, before: dict, merged: dict):
-        """Put the kept node back as *before* when a merge fails with no history row to undo.
+        """Put the kept node back as *before* when a merge or a repair fails with no record.
 
         Only a file that still equals *merged* is replaced: any other content is the
         original, never overwritten, or an edit made since the save.
@@ -3417,7 +3417,7 @@ class MemoryEngine:
                     repaired_at[(*ends, detail["edge_type"])] = entry["performed_at"]
 
         added: list[dict] = []
-        changed: dict[str, MemoryNode] = {}
+        changed: dict[str, tuple[MemoryNode, dict]] = {}  # with the keeper as it was before
         given: list[tuple[str, str, Connection]] = []
         for position, row in enumerate(rows):
             keeper = survivor(row["removed_node_id"])
@@ -3454,8 +3454,8 @@ class MemoryEngine:
                     continue
                 # Also makes a second merge that lost the same connection a duplicate.
                 repaired = c.model_copy(update={"target": target.id})
+                changed.setdefault(keeper.id, (keeper, keeper.model_dump(mode="json")))
                 keeper.connections.append(repaired)
-                changed[keeper.id] = keeper
                 into_keeper = merge_of[row["removed_node_id"]]
                 while into_keeper["kept_node_id"] != keeper.id:
                     into_keeper = merge_of[into_keeper["kept_node_id"]]
@@ -3474,27 +3474,38 @@ class MemoryEngine:
                 })
 
         if not dry_run:
-            for node in changed.values():
+            for node, before in changed.values():
                 node.touch_updated()
-                self.builder.index_single(self.file_store.save(node))
-            # The undo of the merge that brought them to the keeper takes them off again.
-            with self.db.transaction() as tx:
-                for merge_id, keeper_id, c in given:
-                    tx.execute(
-                        "INSERT INTO audit_log (operation, node_id, detail, performed_at) "
-                        "VALUES ('repair_merged_connection', ?, ?, ?)",
-                        (keeper_id, json.dumps({
-                            "merge_id": merge_id,
-                            "target_id": c.target,
-                            "edge_type": c.edge.value,
-                        }), datetime.now(timezone.utc).isoformat()),
-                    )
-                    tx.execute(
-                        "UPDATE merge_history SET kept_node_merged = "
-                        "json_insert(kept_node_merged, '$.connections[#]', json(?)) "
-                        "WHERE id = ? AND kept_node_merged IS NOT NULL",
-                        (c.model_dump_json(), merge_id),
-                    )
+                repaired_node = parse_node(serialize_node(node)).model_dump(mode="json")
+                # A retry skips a connection that the file declares, so none may stay there without
+                # its record: the save comes after the rows, and an error after the save puts the
+                # file back, once the rows are rolled back.
+                # shortcut: a process killed between save and COMMIT leaves one keeper unrecorded,
+                # write an intent record before the save if that ever happens.
+                with (
+                    self._keeper_restored_on_error(before, repaired_node),
+                    self.db.transaction() as tx,
+                ):
+                    for merge_id, keeper_id, c in given:
+                        if keeper_id != node.id:
+                            continue
+                        tx.execute(
+                            "INSERT INTO audit_log (operation, node_id, detail, performed_at) "
+                            "VALUES ('repair_merged_connection', ?, ?, ?)",
+                            (keeper_id, json.dumps({
+                                "merge_id": merge_id,
+                                "target_id": c.target,
+                                "edge_type": c.edge.value,
+                            }), datetime.now(timezone.utc).isoformat()),
+                        )
+                        # The undo of the merge that brought it to the keeper takes it off again.
+                        tx.execute(
+                            "UPDATE merge_history SET kept_node_merged = "
+                            "json_insert(kept_node_merged, '$.connections[#]', json(?)) "
+                            "WHERE id = ? AND kept_node_merged IS NOT NULL",
+                            (c.model_dump_json(), merge_id),
+                        )
+                    self.builder.index_single(self.file_store.save(node))
         return {"dry_run": dry_run, "edges": added}
 
     # --- Audit log ---
