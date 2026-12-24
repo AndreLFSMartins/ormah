@@ -34,9 +34,10 @@ def lost(engine):
     engine.builder.index_single(engine.file_store.save(node))
     row = engine.list_merges(1)[0]
     merged = {**json.loads(row["kept_node_merged"]), "connections": []}
+    moved = [{"source_id": keep, "target_id": target, "edge_type": "supports"}]
     engine.db.conn.execute(
-        "UPDATE merge_history SET kept_node_merged = ? WHERE id = ?",
-        (json.dumps(merged), row["id"]),
+        "UPDATE merge_history SET kept_node_merged = ?, remapped_edges = ? WHERE id = ?",
+        (json.dumps(merged), json.dumps(moved), row["id"]),
     )
     engine.db.conn.commit()
     return keep, target

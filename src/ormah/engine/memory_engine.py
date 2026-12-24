@@ -3411,11 +3411,15 @@ class MemoryEngine:
                 continue  # gone, or restored with its own connections
             removed = MemoryNode.model_validate_json(row["removed_node_snapshot"])
             edges = json.loads(row["original_edges"])
-            recorded = {
-                (e["target_id"], e["edge_type"]) for e in edges if e["source_id"] == removed.id
+            # Only a merge before #85 recorded its outgoing edges as remapped, and it left out
+            # one that it skipped. The oldest rows recorded none: any original edge can be one.
+            moved = {
+                (e["target_id"], e["edge_type"])
+                for e in json.loads(row["remapped_edges"] or row["original_edges"])
+                if e["source_id"] in (row["kept_node_id"], removed.id)
             }
             for c in _outgoing_connections(removed, edges):
-                if (c.target, c.edge.value) not in recorded:
+                if (c.target, c.edge.value) not in moved:
                     continue
                 target = survivor(c.target)
                 if target is None or target.id == keeper.id:

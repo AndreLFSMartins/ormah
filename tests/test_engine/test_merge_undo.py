@@ -2347,3 +2347,44 @@ def test_undo_takes_off_a_repaired_connection_whose_target_was_merged(
     engine.undo_merge(merge_id)
 
     assert _supports(engine, keep) == ([], [])
+
+
+@pytest.mark.parametrize("target_merged", [False, True])
+def test_the_repair_leaves_out_a_connection_that_the_merge_did_not_move(engine, target_merged):
+    """The target linked to the keeper then. That link was removed on purpose since."""
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, target, keep)
+    _support(engine, gone, target)
+    _merge(engine, keep, gone)
+    if target_merged:
+        _merge(engine, heir, target)
+    _drop_supports(engine, heir if target_merged else target)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == []
+    assert _supports(engine, keep) == ([], [])
+
+
+def test_the_repair_leaves_out_a_connection_that_an_old_merge_skipped(engine):
+    """An old merge recorded what it moved: the target it skipped is not there."""
+    keep, gone, skipped, lost = _nodes(engine, "Keeper", "Removed", "Skipped", "Lost")
+    _support(engine, skipped, keep)
+    _support(engine, gone, skipped)
+    _support(engine, gone, lost)
+    merge_id = _old_merge(engine, keep, gone, keeper_snapshot=True)
+    remapped = [
+        e for e in json.loads(engine.list_merges(1)[0]["remapped_edges"])
+        if e["target_id"] != skipped
+    ]
+    engine.db.conn.execute(
+        "UPDATE merge_history SET remapped_edges = ? WHERE id = ?",
+        (json.dumps(remapped), merge_id),
+    )
+    engine.db.conn.commit()
+    _drop_supports(engine, skipped)
+
+    report = engine.repair_merged_connections(dry_run=False)
+
+    assert _supports_added(report) == [(merge_id, keep, lost, 0.8)]
+    assert _supports(engine, keep) == _both((lost, 0.8))
