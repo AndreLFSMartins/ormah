@@ -80,13 +80,19 @@ CREATE TABLE IF NOT EXISTS merge_history (
     removed_node_id TEXT NOT NULL,
     removed_node_snapshot TEXT NOT NULL,  -- full MemoryNode JSON
     kept_node_snapshot TEXT,              -- MemoryNode JSON of the keeper before the merge
-    kept_node_merged TEXT,                -- and right after it, so undo can detect a later edit;
+    kept_node_merged TEXT,                -- and right after it, so undo can detect a later edit,
+                                           -- plus the connections the repair gave it since;
                                            -- both NULL for rows written before they existed
     original_edges TEXT NOT NULL,         -- JSON array of edge dicts
     remapped_edges TEXT,                  -- JSON array of the incoming edges execute_merge inserted
                                            -- (source_id, target_id, edge_type); outgoing ones too
                                            -- in rows before #85. NULL for rows written before
                                            -- this column existed
+    neighbour_connections TEXT,           -- JSON array of the connections to the removed node that
+                                           -- execute_merge found in the neighbours' files
+                                           -- (source_id, connection, retargeted; false when it
+                                           -- dropped the connection as a duplicate). NULL for rows
+                                           -- written before this column existed
     merged_at TEXT NOT NULL,
     undone_at TEXT                        -- NULL until rollback
 );

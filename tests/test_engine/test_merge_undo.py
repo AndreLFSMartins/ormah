@@ -1900,6 +1900,157 @@ def test_undo_keeps_a_later_connection_that_the_merge_did_not_copy(engine):
     assert (target, 0.8) in _supports(engine, keep)[0]
 
 
+@pytest.mark.parametrize("own_first", [False, True])
+def test_undo_keeps_an_own_connection_that_a_later_merge_joined_with_the_copy(engine, own_first):
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    if own_first:
+        _support(engine, keep, heir)
+    merge_id = _merge(engine, keep, gone)
+    if not own_first:
+        _support(engine, keep, heir)
+    _merge(engine, heir, target)
+    assert _supports(engine, keep) == _both((heir, 0.8))
+
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+
+    assert _supports(engine, keep) == _both((heir, 0.8))
+    engine.rebuild_index()
+    assert _supports(engine, keep) == _both((heir, 0.8))
+
+
+def test_undo_drops_a_retargeted_copy_whose_index_row_the_later_merge_skipped(engine):
+    """The heir links to the keeper: only the file of the keeper is retargeted."""
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, heir, keep, 0.9)
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    _merge(engine, heir, target)
+    assert _supports(engine, keep) == ([(heir, 0.8)], [])
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == ([], [])
+
+
+@pytest.mark.parametrize("undo_later_first", [False, True])
+@pytest.mark.parametrize("own_weight", [0.8, 0.9])
+@pytest.mark.parametrize("copy_joins_first", [False, True])
+def test_undo_returns_the_own_connection_that_two_later_merges_joined_with_the_copy(
+    engine, monkeypatch, copy_joins_first, own_weight, undo_later_first
+):
+    keep, gone, own, target, heir = _nodes(
+        engine, "Keeper", "Removed", "Own", "Target", "Heir"
+    )
+    # At the weight of the copy, the two connections are equal in every field.
+    reason = None if own_weight == 0.8 else "The keeper's reason."
+    node = engine.file_store.load(keep)
+    node.connections.append(
+        Connection(target=own, edge=EdgeType.supports, weight=own_weight, reason=reason)
+    )
+    engine.builder.index_single(engine.file_store.save(node))
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    order = (target, own) if copy_joins_first else (own, target)
+    later = [_merge(engine, heir, n) for n in order]
+    if undo_later_first:
+        for m in reversed(later):
+            assert engine.undo_merge(m).startswith("Undone merge")
+    now = own if undo_later_first else heir
+
+    _interrupt_undo(engine, monkeypatch, keep, merge_id)
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+
+    for _ in range(2):
+        assert _supports(engine, keep) == _both((now, own_weight))
+        assert reason in {
+            c.reason for c in engine.file_store.load(keep).connections
+            if (c.target, c.edge) == (now, EdgeType.supports)
+        }
+        engine.rebuild_index()
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_undo_returns_a_connection_added_after_the_merge_and_joined_with_the_copy(
+    engine, recorded
+):
+    keep, gone, target, added = _nodes(engine, "Keeper", "Removed", "Target", "Added")
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    _support(engine, keep, added, 0.9)
+    _merge(engine, target, added)
+    assert _supports(engine, keep) == _both((target, 0.8))
+    if not recorded:
+        engine.db.conn.execute("UPDATE merge_history SET neighbour_connections = NULL")
+        engine.db.conn.commit()
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == _both((target, 0.9))
+
+
+def test_undo_returns_the_own_connection_that_had_joined_another_own_one(engine):
+    keep, gone, target, first, second = _nodes(
+        engine, "Keeper", "Removed", "Target", "First", "Second"
+    )
+    _support(engine, keep, first, 0.9)
+    _support(engine, keep, second, 0.7)
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    _merge(engine, first, second)
+    _merge(engine, target, first)
+    assert _supports(engine, keep) == _both((target, 0.8))
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == _both((target, 0.9))
+
+
+def test_undo_does_not_return_an_own_connection_removed_after_it_was_joined(engine):
+    keep, gone, own, target, heir = _nodes(
+        engine, "Keeper", "Removed", "Own", "Target", "Heir"
+    )
+    _support(engine, keep, own, 0.9)
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    _merge(engine, heir, target)
+    _merge(engine, heir, own)
+    _drop_supports(engine, keep)
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == ([], [])
+
+
+def test_undo_keeps_a_connection_added_where_the_retargeted_copy_was(engine):
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    engine.undo_merge(_merge(engine, heir, target))
+    _support(engine, keep, target)
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == _both((target, 0.8))
+
+
+@pytest.mark.parametrize("own_connection", [False, True])
+def test_undo_after_a_later_merge_without_a_neighbour_record(engine, own_connection):
+    """The index rows of the later merge still tell most copies. A doubtful one stays."""
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    merge_id = _merge(engine, keep, gone)
+    if own_connection:
+        _support(engine, keep, heir)
+    _merge(engine, heir, target)
+    engine.db.conn.execute("UPDATE merge_history SET neighbour_connections = NULL")
+    engine.db.conn.commit()
+
+    assert engine.undo_merge(merge_id).startswith("Undone merge")
+
+    assert _supports(engine, keep) == (_both((heir, 0.8)) if own_connection else ([], []))
+
+
 def test_a_failed_merge_leaves_the_keeper_its_original_connections(engine):
     keep, gone, own, target = _nodes(engine, "Keeper", "Removed", "Own", "Target")
     _support(engine, keep, own, 0.9)
@@ -2161,3 +2312,38 @@ def test_undo_without_a_keeper_snapshot_leaves_a_repaired_connection_in_file_and
 
     assert _supports(engine, keep) == _both((target, 0.8))
     assert _supports(engine, gone) == _both((target, 0.8))
+
+
+@pytest.mark.parametrize("target_merged", [False, True])
+def test_undo_of_an_old_merge_keeps_a_connection_that_no_repair_wrote(engine, target_merged):
+    """The merge lost its copy, so the same connection there now is the keeper's own."""
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    merge_id = _old_merge(engine, keep, gone, keeper_snapshot=True)
+    if target_merged:
+        _merge(engine, heir, target)
+    now = heir if target_merged else target
+    _support(engine, keep, now)
+
+    engine.undo_merge(merge_id)
+
+    assert (now, 0.8) in _supports(engine, keep)[0]
+
+
+@pytest.mark.parametrize("merged_before_repair", [False, True])
+def test_undo_takes_off_a_repaired_connection_whose_target_was_merged(
+    engine, merged_before_repair
+):
+    keep, gone, target, heir = _nodes(engine, "Keeper", "Removed", "Target", "Heir")
+    _support(engine, gone, target)
+    merge_id = _old_merge(engine, keep, gone, keeper_snapshot=True)
+    if merged_before_repair:
+        _merge(engine, heir, target)
+    engine.repair_merged_connections(dry_run=False)
+    if not merged_before_repair:
+        _merge(engine, heir, target)
+    assert _supports(engine, keep) == _both((heir, 0.8))
+
+    engine.undo_merge(merge_id)
+
+    assert _supports(engine, keep) == ([], [])

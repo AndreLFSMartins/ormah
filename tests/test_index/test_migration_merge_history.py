@@ -30,3 +30,25 @@ def test_migration_adds_the_keeper_columns_and_leaves_existing_rows_null(tmp_pat
         assert tuple(row) == (None, None, None)
     finally:
         db.close()
+
+
+def test_migration_adds_the_neighbour_connections_column(tmp_path):
+    from ormah.index.db import Database
+
+    db = Database(tmp_path / "before.db")
+    try:
+        db.init_schema()
+        with db.transaction() as conn:
+            conn.execute("ALTER TABLE merge_history DROP COLUMN neighbour_connections")
+            conn.execute(
+                "INSERT INTO merge_history (id, kept_node_id, removed_node_id, "
+                "removed_node_snapshot, original_edges, merged_at) "
+                "VALUES ('m', 'k', 'r', '{}', '[]', '2026-01-01')"
+            )
+
+        db.init_schema()
+
+        row = db.conn.execute("SELECT neighbour_connections FROM merge_history").fetchone()
+        assert tuple(row) == (None,)
+    finally:
+        db.close()
