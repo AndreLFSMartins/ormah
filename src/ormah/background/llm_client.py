@@ -57,6 +57,42 @@ def extract_json(raw: str) -> str:
 
     return stripped
 
+
+def _reject_repeated_keys(pairs: list[tuple]) -> dict:
+    """``object_pairs_hook`` for ``json.loads``, which otherwise keeps only the last value."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated key in the JSON")
+    return result
+
+
+def _has_json_line(text: str) -> bool:
+    """True when a line of *text*, code fences aside, is a JSON value such as ``false``."""
+    for line in re.sub(r"```(?:json)?", "\n", text, flags=re.IGNORECASE).splitlines():
+        try:
+            json.loads(line)
+            return True
+        except json.JSONDecodeError:
+            continue
+    return False
+
+
+def parse_single_json(raw: str):
+    """Parse a reply that must hold exactly one, unambiguous JSON document.
+
+    Same input as :func:`extract_json`, which drops whatever surrounds the first document it
+    finds. Raises ``ValueError`` when that would hide more JSON or a cut reply, or when a key
+    repeats.
+    """
+    document = extract_json(raw)
+    rest = raw.replace(document, "\n", 1)
+    if any(char in "{}[]" for char in rest):
+        raise ValueError("bracket outside the JSON document")
+    if _has_json_line(rest):
+        raise ValueError("second JSON value outside the JSON document")
+    return json.loads(document, object_pairs_hook=_reject_repeated_keys)
+
+
 _cached_adapter: LLMAdapter | None = None
 _adapter_initialised: bool = False
 

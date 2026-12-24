@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 
@@ -121,14 +120,17 @@ def _composite_score(embedding_sim: float, title_sim: float, token_sim: float) -
 def _is_valid_verdict(result) -> bool:
     """True when *result* has the shape the prompt asks for.
 
-    A merge deletes a node, so approving one takes a literal ``true`` and every text field.
+    A merge deletes a node, so approving one takes a literal ``true``, every text field and no
+    other key: an extra one may carry a second, contradictory answer.
     """
     if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
         return False
     if not result["is_duplicate"]:
         return True
-    texts = (result.get(key) for key in ("merged_title", "merged_content", "reason"))
-    return all(isinstance(text, str) and text.strip() for text in texts)
+    text_keys = {"merged_title", "merged_content", "reason"}
+    if result.keys() != {"is_duplicate", *text_keys}:
+        return False
+    return all(isinstance(result[key], str) and result[key].strip() for key in text_keys)
 
 
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
@@ -137,7 +139,7 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
     Returns parsed dict with keys is_duplicate, merged_title, merged_content,
     reason — or None if the LLM is unavailable or returns invalid output.
     """
-    from ormah.background.llm_client import extract_json, llm_generate
+    from ormah.background.llm_client import llm_generate, parse_single_json
 
     prompt = _LLM_DUPLICATE_PROMPT.format(
         title_a=node_row["title"] or "(untitled)",
@@ -153,13 +155,13 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
         return None
 
     try:
-        result = json.loads(extract_json(raw))
+        result = parse_single_json(raw)
         if not _is_valid_verdict(result):
             logger.warning("LLM returned an invalid duplicate verdict; pair left for the next run")
             return None
         return result
-    except json.JSONDecodeError:
-        logger.warning("LLM returned invalid JSON for duplicate check")
+    except ValueError as e:  # includes json.JSONDecodeError
+        logger.warning("LLM returned an unusable reply for duplicate check: %s", e)
         return None
 
 
@@ -439,6 +441,9 @@ def run_duplicate_detection(engine, epoch: int) -> dict | None:
             )
             for pair, llm_result in zip(window, verdicts):
                 pairs_attempted += 1
+                if llm_result is not None:
+                    # only a batched verdict still has it, matched to its pair by pair_batch
+                    llm_result = {k: v for k, v in llm_result.items() if k != "pair_id"}
                 # LLM unavailable, or a batched verdict in the wrong shape — the next run retries
                 if not _is_valid_verdict(llm_result):
                     failed_seed_seqs.add(pair["seed_seq"])
