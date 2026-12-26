@@ -10,6 +10,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from ormah.store.file_store import UnresolvedNodeReference
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -218,6 +220,15 @@ def rebuild_index(request: Request):
     engine = request.app.state.engine
     count = engine.rebuild_index()
     return {"status": "rebuilt", "nodes_indexed": count}
+
+
+@router.post("/repair-merged-connections")
+def repair_merged_connections(request: Request, dry_run: bool = True):
+    """List the connections that merges before #85 lost; write them when dry_run is false."""
+    try:
+        return request.app.state.engine.repair_merged_connections(dry_run=dry_run)
+    except UnresolvedNodeReference as exc:
+        raise HTTPException(status_code=409, detail=f"{exc} Nothing was repaired.") from exc
 
 
 @router.get("/tasks")

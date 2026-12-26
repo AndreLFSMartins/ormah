@@ -151,7 +151,10 @@ class Database:
                 row[1]
                 for row in conn.execute("PRAGMA table_info(merge_history)").fetchall()
             ]
-            for col_name in ("remapped_edges", "kept_node_snapshot", "kept_node_merged"):
+            for col_name in (
+                "remapped_edges", "kept_node_snapshot", "kept_node_merged",
+                "neighbour_connections",
+            ):
                 if col_name not in merge_history_cols:
                     conn.execute(f"ALTER TABLE merge_history ADD COLUMN {col_name} TEXT")
 

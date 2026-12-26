@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from functools import wraps
 import logging
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -92,6 +93,48 @@ def _edited_fields(reference: dict, current: dict) -> list[str]:
     # Links change without an edit too: the auto-linker adds them.
     ignored = {*_KEPT_ACROSS_UNDO, "connections", "deleted_at"}
     return sorted(f for f in current if f not in ignored and current[f] != reference.get(f))
+
+
+def _outgoing_connections(node: MemoryNode, edges: list[dict]) -> list[Connection]:
+    """Every connection from *node*: what its file declares, plus what only *edges* has.
+
+    Merges before #85 wrote these edges in the index only.
+    """
+    outgoing = {
+        (e["target_id"], e["edge_type"]): Connection(
+            target=e["target_id"], edge=e["edge_type"], weight=e["weight"]
+        )
+        for e in edges if e["source_id"] == node.id
+    }
+    outgoing.update({(c.target, c.edge.value): c for c in node.connections})
+    return list(outgoing.values())
+
+
+def _merged_target_connections(merge, node_id: str) -> list[tuple[dict, bool]]:
+    """The connections to *merge*'s removed node that it found in the file of *node_id*.
+
+    Each comes with True if the merge retargeted it to the kept node, and False if it
+    dropped it, as the file already had that edge. A row without the record tells it from
+    the index, with no reason: there, False can also be a retargeted connection whose row
+    was skipped for an edge in the other direction.
+    """
+    if merge["neighbour_connections"] is not None:
+        return [
+            (c["connection"], c["retargeted"])
+            for c in json.loads(merge["neighbour_connections"]) if c["source_id"] == node_id
+        ]
+    inserted = {
+        (e["source_id"], e["target_id"], e["edge_type"])
+        for e in json.loads(merge["remapped_edges"] or "[]")
+    }
+    return [
+        (
+            {"target": e["target_id"], "edge": e["edge_type"], "weight": e["weight"]},
+            (node_id, merge["kept_node_id"], e["edge_type"]) in inserted,
+        )
+        for e in json.loads(merge["original_edges"])
+        if (e["source_id"], e["target_id"]) == (node_id, merge["removed_node_id"])
+    ]
 
 
 # Issue #220: the only feedback sources that count as confirmed use. Fail-closed —
@@ -2690,10 +2733,23 @@ class MemoryEngine:
 
         # The kept node's own connections to the removed one would dangle.
         kept.connections = [c for c in kept.connections if c.target != removed.id]
+        # The removed node's connections go in the file: a reindex deletes any other (#85).
+        # What the kept node declares wins, and so does an edge in the other direction.
+        taken = {(c.target, c.edge.value) for c in kept.connections} | {
+            (r["source_id"], r["edge_type"])
+            for r in self.db.conn.execute(
+                "SELECT source_id, edge_type FROM edges WHERE target_id IN (?, ?)",
+                (kept.id, removed.id),
+            )
+        }
+        kept.connections.extend(
+            c for c in _outgoing_connections(removed, original_edges)
+            if c.target not in (kept.id, removed.id) and (c.target, c.edge.value) not in taken
+        )
 
         # Save kept node, re-index, re-embed
         # NOTE: index_single calls _remove_node internally which wipes edges,
-        # so we must remap edges and restore incoming edges AFTER this step.
+        # so we must remap the incoming edges AFTER this step.
         kept.touch_updated()
         # undo_merge compares this with a parsed file, and the round trip can normalize a
         # field. Never read the file for it: an edit made since the save would pass as ours.
@@ -2716,14 +2772,16 @@ class MemoryEngine:
                     (self.user_node_id, kept.id, EdgeType.defines.value),
                 )
 
-            # Remap edges: point removed→kept (skip self-loops and duplicates)
+            # Remap the incoming edges: point removed→kept (skip self-loops and duplicates).
+            # index_single already wrote the outgoing ones, from the kept node's file.
             # Done AFTER index_single since that rebuilds the kept node's OWN edges. Since #123
             # it no longer touches the edges pointing AT the kept node, so those need no rescue.
             affected_node_ids: set[str] = set()
             remapped_edges: list[dict] = []
             for edge in original_edges:
-                new_source = kept.id if edge["source_id"] == removed.id else edge["source_id"]
-                new_target = kept.id if edge["target_id"] == removed.id else edge["target_id"]
+                if edge["source_id"] == removed.id:
+                    continue
+                new_source, new_target = edge["source_id"], kept.id
 
                 # Skip self-loops
                 if new_source == new_target:
@@ -2739,8 +2797,7 @@ class MemoryEngine:
                 # above it the neighbour would never get rewritten. Runs AFTER the self-loop skip
                 # on purpose: a self-loop only arises when source_id is the KEPT node's own edge
                 # to removed, and that connection was pruned before the kept node was saved.
-                if edge["source_id"] != removed.id:
-                    affected_node_ids.add(edge["source_id"])
+                affected_node_ids.add(edge["source_id"])
 
                 # Skip the removed node's about_self edge when its label is not carried.
                 # The self node's markdown keeps the entry: the index ignores a missing
@@ -2838,6 +2895,7 @@ class MemoryEngine:
             )
 
         # Update markdown files: rewrite connections from removed→kept
+        neighbour_connections: list[dict] = []
         for node_id in affected_node_ids:
             neighbor = self.file_store.load(node_id)
             if neighbor is None:
@@ -2873,6 +2931,10 @@ class MemoryEngine:
                         # edge's weight (INSERT OR REPLACE, last one wins) (#123). Drop this
                         # connection instead. Covers every connection to removed sharing that
                         # edge_type, since the pre-existing declaration always wins.
+                        neighbour_connections.append({
+                            "source_id": node_id, "connection": c.model_dump(mode="json"),
+                            "retargeted": False,
+                        })
                         updated = True
                         continue
                     if last_removed_connection_by_edge[c.edge] is not c:
@@ -2881,6 +2943,10 @@ class MemoryEngine:
                         # reindexing, so drop this one silently (#123).
                         updated = True
                         continue
+                    neighbour_connections.append({
+                        "source_id": node_id, "connection": c.model_dump(mode="json"),
+                        "retargeted": True,
+                    })
                     c.target = kept.id
                     existing_kept_edges.add(c.edge)
                     updated = True
@@ -2889,6 +2955,20 @@ class MemoryEngine:
                 neighbor.connections = new_connections
                 neighbor.touch_updated()
                 self.file_store.save(neighbor)
+
+        # After the files, so it never claims a rewrite that a crash prevented. The merge is
+        # already committed and undo works without the record, so a failure must not stop it.
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE merge_history SET neighbour_connections = ? WHERE id = ?",
+                    (json.dumps(neighbour_connections), merge_id),
+                )
+        except sqlite3.Error:
+            # With the traceback: on a locked database the rollback error hides the cause.
+            logger.warning(
+                "Failed to record the neighbour connections of merge %s", merge_id, exc_info=True
+            )
 
         # The markdown side of the kept node's dropped label, or a rebuild restores the edge.
         self_node = (
@@ -2951,7 +3031,7 @@ class MemoryEngine:
 
     @contextmanager
     def _keeper_restored_on_error(self, before: dict, merged: dict):
-        """Put the kept node back as *before* when a merge fails with no history row to undo.
+        """Put the kept node back as *before* when a merge or a repair fails with no record.
 
         Only a file that still equals *merged* is replaced: any other content is the
         original, never overwritten, or an edit made since the save.
@@ -3015,6 +3095,7 @@ class MemoryEngine:
             problem = self._later_merge_problem(row, "removed")
             if problem is None:
                 kept_node, problem = self._keeper_before_merge(row)
+                keeper = kept_node or self.file_store.resolve(row["kept_node_id"])
             if problem is None:
                 node, problem = self._removed_before_merge(row)
         except UnresolvedNodeReference as exc:
@@ -3062,8 +3143,15 @@ class MemoryEngine:
                     }
                 )
 
+        # What the keeper's file declares stays: the row must match the file.
+        declared = {(c.target, c.edge.value) for c in keeper.connections} if keeper else set()
         with self.db.transaction() as conn:
             for edge in edges_to_delete:
+                if (
+                    edge["source_id"] == row["kept_node_id"]
+                    and (edge["target_id"], edge["edge_type"]) in declared
+                ):
+                    continue
                 conn.execute(
                     "DELETE FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = ?",
                     (edge["source_id"], edge["target_id"], edge["edge_type"]),
@@ -3154,17 +3242,97 @@ class MemoryEngine:
                 break
             live.update({f: before[f] for f in fields})
 
-        # Links change without an edit (the auto-linker adds them): carry those changes over.
-        dropped = [c for c in merged["connections"] if c not in current["connections"]]
-        gained = [
-            c for c in current["connections"]
-            if c not in merged["connections"] and c not in before["connections"]
-        ]
         return MemoryNode.model_validate({
             **before,
             **live,
-            "connections": [c for c in before["connections"] if c not in dropped] + gained,
+            "connections": self._connections_before_merge(row, before, merged, current),
         }), None
+
+    def _connections_before_merge(
+        self, row, before: dict, merged: dict, current: dict
+    ) -> list[dict]:
+        """The connections that the keeper would have now without *row*'s merge.
+
+        Links change without an edit (the auto-linker adds them), so what changed since the
+        merge stays. An equal value does not tell a copy from the keeper's own connection:
+        each one is followed through the later merges of its target, which retarget it, or
+        join it with the one that the file already had. The undo of a later merge does not
+        write the old target back (#79), so undone merges count for where it is in the file.
+        """
+        def link_of(c: dict) -> dict:
+            return {"value": c, "targets": [c["target"]], "joined": None, "join_order": 0}
+
+        links = [link_of(c) for c in merged["connections"]]
+        own_links = [
+            next((k for k in links if k["value"] == c), None) or link_of(c)
+            for c in before["connections"]
+        ]
+        joins = 0
+        # The node that each of the keeper's own targets is now.
+        home = {c["target"]: c["target"] for c in before["connections"]}
+        for merge in self.db.conn.execute(
+            "SELECT kept_node_id, removed_node_id, original_edges, remapped_edges, "
+            "neighbour_connections, undone_at FROM merge_history "
+            "WHERE merged_at > ? ORDER BY merged_at", (row["merged_at"],),
+        ).fetchall():
+            old, new = merge["removed_node_id"], merge["kept_node_id"]
+            if merge["undone_at"] is None:
+                home = {t: new if now == old else now for t, now in home.items()}
+            for c, retargeted in _merged_target_connections(merge, row["kept_node_id"]):
+                link = next((
+                    k for k in links if not k["joined"] and k["targets"][-1] == old
+                    and all(k["value"][f] == v for f, v in c.items() if f != "target")
+                ), None)
+                if retargeted:
+                    if link:
+                        link["targets"].append(new)
+                    continue
+                holder = next((
+                    k for k in links if not k["joined"]
+                    and (k["targets"][-1], k["value"]["edge"]) == (new, c["edge"])
+                ), None)
+                if holder is None:
+                    continue  # the keeper got that connection after the merge, so it stays
+                if link is None:  # the keeper got this one after the merge
+                    link = link_of(c)
+                    links.append(link)
+                    own_links.append(link)
+                    home.setdefault(old, old if merge["undone_at"] else new)
+                joins += 1
+                link.update(joined=holder, join_order=joins)
+
+        def in_file(link: dict) -> dict | None:
+            """The entry of the keeper's file that stands for *link* now."""
+            while link["joined"]:
+                link = link["joined"]
+            entries = ({**link["value"], "target": t} for t in reversed(link["targets"]))
+            return next((c for c in entries if c in current["connections"]), None)
+
+        explained = [in_file(link) for link in links if not link["joined"]]
+        gained = [
+            c for c in current["connections"]
+            if c not in explained and c not in before["connections"]
+        ]
+        gained_keys = {(c["target"], c["edge"]) for c in gained}
+
+        def precedence(link: dict) -> tuple[int, ...]:
+            """Of two at one target, the one that was there first wins, as in a merge."""
+            holder = link["joined"]
+            return (*precedence(holder), link["join_order"]) if holder else ()
+
+        own: list[dict] = []
+        for link in sorted(own_links, key=precedence):
+            c = {**link["value"], "target": home[link["value"]["target"]]}
+            if (
+                link in links  # else it named the removed node, and the merge took it off
+                and not in_file(link)
+                and c not in current["connections"]  # a failed attempt can have put it there
+            ):
+                continue  # removed since the merge
+            taken = {(o["target"], o["edge"]) for o in own} if link["joined"] else set()
+            if (c["target"], c["edge"]) not in gained_keys | taken:
+                own.append(c)
+        return own + gained
 
     def _removed_before_merge(self, row) -> tuple[MemoryNode | None, str | None]:
         """The removed node as *row*'s merge found it, or why undo must not restore it."""
@@ -3189,6 +3357,164 @@ class MemoryEngine:
             "SELECT * FROM merge_history ORDER BY merged_at DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    @_serialized_memory_operation
+    def repair_merged_connections(self, dry_run: bool = True) -> dict:
+        """Give kept nodes the outgoing connections that merges before #85 lost.
+
+        Follows chains of merges, skips undone merges and endpoints that no longer exist,
+        and adds nothing that either node's file already declares, or that a merge or an
+        earlier repair wrote to the keeper's file: if that is missing now, it was removed on
+        purpose. An edge that only the index has is reported with ``in_index``: the next
+        reindex would delete it. A dry run writes nothing. A file that will not parse raises
+        `UnresolvedNodeReference` before anything is written.
+        """
+        conn = self.db.conn
+        rows = conn.execute(
+            "SELECT * FROM merge_history WHERE undone_at IS NULL ORDER BY merged_at"
+        ).fetchall()
+        merge_of = {r["removed_node_id"]: r for r in rows}
+        loaded: dict[str, MemoryNode | None] = {}
+
+        def survivor(node_id: str | None) -> MemoryNode | None:
+            """The live node that *node_id* is now, through any later merge."""
+            seen: set[str] = set()
+            while node_id is not None and node_id not in seen:
+                seen.add(node_id)
+                if node_id not in loaded:
+                    loaded[node_id] = self.file_store.resolve(node_id)
+                if loaded[node_id] is not None:
+                    return loaded[node_id]
+                node_id = merge_of[node_id]["kept_node_id"] if node_id in merge_of else None
+            return None
+
+        def declares(node: MemoryNode, target: MemoryNode, edge: EdgeType) -> bool:
+            return any((c.target, c.edge) == (target.id, edge) for c in node.connections)
+
+        def written(position: int, c: Connection) -> bool:
+            """Whether the merge at *position*, or a later one, left *c* in the keeper's file.
+
+            A later merge that lost it again has it in its own removed node.
+            """
+            keeper_id, target_id = rows[position]["kept_node_id"], c.target
+            for merge in rows[position:]:
+                if merge["removed_node_id"] == keeper_id:
+                    keeper_id = merge["kept_node_id"]
+                elif merge["removed_node_id"] == target_id:
+                    target_id = merge["kept_node_id"]
+                if merge["kept_node_id"] == keeper_id and merge["kept_node_merged"]:
+                    if any(
+                        (d["target"], d["edge"]) == (target_id, c.edge.value)
+                        for d in json.loads(merge["kept_node_merged"])["connections"]
+                    ):
+                        return True
+            return False
+
+        # When an earlier repair wrote each connection, by the nodes that its ends are now. Undo
+        # of the merge that brought it to the keeper takes it off again, so that one is void.
+        repaired_at: dict[tuple[str, str, str], str] = {}
+        applied = {r["id"] for r in rows}
+        for entry in conn.execute(
+            "SELECT node_id, detail, performed_at FROM audit_log "
+            "WHERE operation = 'repair_merged_connection' ORDER BY id"
+        ).fetchall():
+            detail = json.loads(entry["detail"])
+            source, target = survivor(entry["node_id"]), survivor(detail["target_id"])
+            if detail["merge_id"] in applied and source and target:
+                for ends in ((source.id, target.id), (target.id, source.id)):
+                    repaired_at[(*ends, detail["edge_type"])] = entry["performed_at"]
+
+        added: list[dict] = []
+        changed: dict[str, tuple[MemoryNode, dict]] = {}  # with the keeper as it was before
+        given: list[tuple[str, str, Connection]] = []
+        for position, row in enumerate(rows):
+            keeper = survivor(row["removed_node_id"])
+            if keeper is None or keeper.id == row["removed_node_id"]:
+                continue  # gone, or restored with its own connections
+            removed = MemoryNode.model_validate_json(row["removed_node_snapshot"])
+            edges = json.loads(row["original_edges"])
+            # Only a merge before #85 recorded its outgoing edges as remapped, and it left out
+            # one that it skipped. The oldest rows recorded none: any original edge can be one.
+            moved = {
+                (e["target_id"], e["edge_type"])
+                for e in json.loads(row["remapped_edges"] or row["original_edges"])
+                if e["source_id"] in (row["kept_node_id"], removed.id)
+            }
+            for c in _outgoing_connections(removed, edges):
+                if (c.target, c.edge.value) not in moved:
+                    continue
+                target = survivor(c.target)
+                if target is None or target.id == keeper.id:
+                    continue
+                if declares(keeper, target, c.edge) or declares(target, keeper, c.edge):
+                    continue
+                indexed_sources = {
+                    r["source_id"] for r in conn.execute(
+                        "SELECT source_id FROM edges WHERE edge_type = ? AND "
+                        "((source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?))",
+                        (c.edge.value, keeper.id, target.id, target.id, keeper.id),
+                    )
+                }
+                if target.id in indexed_sources or written(position, c):
+                    continue
+                # Only for a merge before that repair: a later one can lose it again.
+                if repaired_at.get((keeper.id, target.id, c.edge.value), "") > row["merged_at"]:
+                    continue
+                # Also makes a second merge that lost the same connection a duplicate.
+                repaired = c.model_copy(update={"target": target.id})
+                changed.setdefault(keeper.id, (keeper, keeper.model_dump(mode="json")))
+                keeper.connections.append(repaired)
+                into_keeper = merge_of[row["removed_node_id"]]
+                while into_keeper["kept_node_id"] != keeper.id:
+                    into_keeper = merge_of[into_keeper["kept_node_id"]]
+                given.append((into_keeper["id"], keeper.id, repaired))
+                added.append({
+                    "merge_id": row["id"],
+                    "merged_at": row["merged_at"],
+                    "source_id": keeper.id,
+                    "source_title": keeper.title or keeper.content[:60],
+                    "edge_type": c.edge.value,
+                    "target_id": target.id,
+                    "target_title": target.title or target.content[:60],
+                    "weight": c.weight,
+                    "reason": c.reason,
+                    "in_index": keeper.id in indexed_sources,
+                })
+
+        if not dry_run:
+            for node, before in changed.values():
+                node.touch_updated()
+                repaired_node = parse_node(serialize_node(node)).model_dump(mode="json")
+                # A retry skips a connection that the file declares, so none may stay there without
+                # its record: the save comes after the rows, and an error after the save puts the
+                # file back, once the rows are rolled back.
+                # shortcut: a process killed between save and COMMIT leaves one keeper unrecorded,
+                # write an intent record before the save if that ever happens.
+                with (
+                    self._keeper_restored_on_error(before, repaired_node),
+                    self.db.transaction() as tx,
+                ):
+                    for merge_id, keeper_id, c in given:
+                        if keeper_id != node.id:
+                            continue
+                        tx.execute(
+                            "INSERT INTO audit_log (operation, node_id, detail, performed_at) "
+                            "VALUES ('repair_merged_connection', ?, ?, ?)",
+                            (keeper_id, json.dumps({
+                                "merge_id": merge_id,
+                                "target_id": c.target,
+                                "edge_type": c.edge.value,
+                            }), datetime.now(timezone.utc).isoformat()),
+                        )
+                        # The undo of the merge that brought it to the keeper takes it off again.
+                        tx.execute(
+                            "UPDATE merge_history SET kept_node_merged = "
+                            "json_insert(kept_node_merged, '$.connections[#]', json(?)) "
+                            "WHERE id = ? AND kept_node_merged IS NOT NULL",
+                            (c.model_dump_json(), merge_id),
+                        )
+                    self.builder.index_single(self.file_store.save(node))
+        return {"dry_run": dry_run, "edges": added}
 
     # --- Audit log ---
 
