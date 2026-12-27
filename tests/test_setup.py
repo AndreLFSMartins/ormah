@@ -3827,6 +3827,7 @@ class TestPreloadLocalModels:
         )
         reranker_cls.assert_called_once_with(
             "Xenova/ms-marco-MiniLM-L-6-v2", cache_dir=str(tmp_path), enable_cpu_mem_arena=False,
+            local_files_only=False,
         )
 
     def test_skips_reranker_preload_when_disabled(self, tmp_path):
@@ -3867,6 +3868,7 @@ class TestPreloadLocalModels:
             "Xenova/ms-marco-MiniLM-L-6-v2",
             cache_dir=str(tmp_path),
             enable_cpu_mem_arena=False,
+            local_files_only=False,
         )
 
 
