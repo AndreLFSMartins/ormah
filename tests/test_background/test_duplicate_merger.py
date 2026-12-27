@@ -1170,3 +1170,50 @@ def test_single_verdict_merges(engine, template):
 
     remaining = [n for n in (engine.file_store.load(id_a), engine.file_store.load(id_b)) if n]
     assert [n.content for n in remaining] == [content]
+
+
+@pytest.mark.parametrize("field", ["merged_title", "merged_content", "reason"])
+@pytest.mark.parametrize("value", ["\u200b", "\u200b \n\ufeff"])
+def test_duplicate_verdict_with_only_invisible_text_does_not_merge(engine, caplog, field, value):
+    _assert_invalid_verdict_is_retried(engine, caplog, json.dumps({**_VALID_VERDICT, field: value}))
+    assert "invalid duplicate verdict" in caplog.text
+
+
+@pytest.mark.parametrize("content", ["\u200btext", "Family: \U0001f468\u200d\U0001f469\u200d\U0001f467"])
+def test_invisible_characters_next_to_visible_text_merge_unchanged(engine, content):
+    from ormah.background.duplicate_merger import run_duplicate_detection
+
+    id_a, id_b = _create_pair(engine)
+    engine.settings.auto_merge_threshold = 0.0
+    engine.settings.llm_provider = "ollama"
+    _reset_adapter()
+
+    with patch(_LLM_PATCH, return_value=json.dumps({**_VALID_VERDICT, "merged_content": content})):
+        run_duplicate_detection(engine)
+
+    remaining = [n for n in (engine.file_store.load(id_a), engine.file_store.load(id_b)) if n]
+    assert [n.content for n in remaining] == [content]
+
+
+def test_batched_verdict_with_only_invisible_content_does_not_merge(engine, caplog):
+    from ormah.background.duplicate_merger import run_duplicate_detection
+
+    content = "ormah stores memories in sqlite with fts5"
+    ids = [_make_fact(engine, "ormah storage", content)[0] for _ in range(3)]
+    engine.settings.llm_provider = "ollama"
+    engine.settings.maintenance_pairs_per_call = 3
+    engine.settings.auto_merge_threshold = 0.0
+    _reset_adapter()
+
+    def generate(settings, prompt, json_mode=True, **kw):
+        return json.dumps({"verdicts": [
+            {"pair_id": i, **_VALID_VERDICT, "merged_content": "\u200b"}
+            for i in range(prompt.count("### Pair "))]})
+
+    with patch("ormah.background.llm.pair_batch.llm_generate", generate):
+        stats = run_duplicate_detection(engine)
+
+    assert stats["pairs_attempted"] == 3
+    assert stats["merged"] == 0
+    assert [engine.file_store.load(node_id).content for node_id in ids] == [content] * 3
+    assert caplog.text.count("invalid duplicate verdict") == 3

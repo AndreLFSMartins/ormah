@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import unicodedata
 
 from ormah.background.memory_lock import RestoredUnderfoot, restore_aware_job
 
@@ -117,11 +118,16 @@ def _composite_score(embedding_sim: float, title_sim: float, token_sim: float) -
     return _W_EMBEDDING * embedding_sim + _W_TITLE * title_sim + _W_TOKEN * token_sim
 
 
+def _has_visible_text(value) -> bool:
+    """True when *value* is a string with a character outside Unicode categories C* and Z*."""
+    return isinstance(value, str) and any(unicodedata.category(c)[0] not in "CZ" for c in value)
+
+
 def _is_valid_verdict(result) -> bool:
     """True when *result* has the shape the prompt asks for.
 
-    A merge deletes a node, so approving one takes a literal ``true``, every text field and no
-    other key: an extra one may carry a second, contradictory answer.
+    A merge deletes a node, so approving one takes a literal ``true``, visible text in every
+    text field and no other key: an extra one may carry a second, contradictory answer.
     """
     if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
         return False
@@ -130,7 +136,7 @@ def _is_valid_verdict(result) -> bool:
     text_keys = {"merged_title", "merged_content", "reason"}
     if result.keys() != {"is_duplicate", *text_keys}:
         return False
-    return all(isinstance(result[key], str) and result[key].strip() for key in text_keys)
+    return all(_has_visible_text(result[key]) for key in text_keys)
 
 
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
@@ -446,6 +452,9 @@ def run_duplicate_detection(engine, epoch: int) -> dict | None:
                     llm_result = {k: v for k, v in llm_result.items() if k != "pair_id"}
                 # LLM unavailable, or a batched verdict in the wrong shape — the next run retries
                 if not _is_valid_verdict(llm_result):
+                    if llm_result is not None:  # the single path already warned
+                        logger.warning(
+                            "LLM returned an invalid duplicate verdict; pair left for the next run")
                     failed_seed_seqs.add(pair["seed_seq"])
                     continue
                 pairs_evaluated += 1
