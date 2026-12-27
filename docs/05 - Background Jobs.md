@@ -89,15 +89,35 @@ Instead it:
 3. gives the keeper the higher tier of the two; when that raises it, also the later usage clock of the two (`last_accessed`, `last_review`, `stability`), so the next decay run does not archive it again
 4. gives the keeper the later `valid_until` of the two; if either has none, the keeper does not expire
 5. optionally overwrites the keeper's title/content with merged content
-6. remaps edges from removed -> kept
-7. soft-deletes the removed markdown node
+6. copies the removed node's outgoing connections to the keeper's markdown, with their type, weight and reason, so a reindex keeps them. The keeper's own declaration wins over one of the same type to the same target. A connection between the two nodes is dropped, and so is one that already exists in the other direction
+7. remaps the incoming edges from removed -> kept, in the index and in the neighbours' markdown
 8. records merge history
+9. soft-deletes the removed markdown node
 
 In other words, duplicate merging keeps one existing node, updates it if needed, and removes the other; it does not create a separate canonical merged node.
 
-`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access, a score, a tier (with its archive date) or a space that the keeper got since is not an edit; undo keeps it. A tier that did not change since returns to the one before the merge. Undo also refuses when the merge released a locked space and the keeper got a new space since.
+`MemoryEngine.undo_merge()` restores both nodes. It refuses when the keeper was edited after the merge, or when a later merge used it: undo the later merge first. A link, an access, a score, a tier (with its archive date) or a space that the keeper got since is not an edit; undo keeps it. The connections copied from the removed node leave the keeper, also when a later merge pointed them at another node. The keeper's own connections stay, also when a later merge joined one with a copy; when the undo cannot tell the two apart, it keeps the connection. A tier that did not change since returns to the one before the merge. Undo also refuses when the merge released a locked space and the keeper got a new space since.
 
 An undo that failed midway can be repeated. The repeat refuses when the removed node, which the failed attempt restored, was edited since, or when a later merge used it: undo the later merge first.
+
+### Repair of connections lost by old merges
+
+Merges made before #85 moved the removed node's outgoing connections in the index only, and the next reindex of the keeper deleted them. `POST /admin/repair-merged-connections` recovers them from `merge_history`, in markdown and index. It runs in the server, because a second process must not write to the same store. `<port>` is the port the server listens on.
+
+```bash
+# 1. Dry run (the default): writes nothing, lists what it would add
+curl -fsS -X POST "http://127.0.0.1:<port>/admin/repair-merged-connections" > dry-run.json
+# 2. Back up the memories
+ormah backup create
+# 3. Write
+curl -fsS -X POST "http://127.0.0.1:<port>/admin/repair-merged-connections?dry_run=false"
+```
+
+Each entry in `edges` has the merge ID and date, both nodes with their titles, the edge type, weight and reason, and `in_index`. **Read the dry run before the real run.** For an old merge, the repair cannot tell a connection lost by this defect from one that a person removed on purpose, and the real run adds every entry in the list. A connection that a merge or an earlier repair did write to the keeper's file, or that a merge did not move because the two nodes were already linked, is not in the list: if it is missing now, it was removed on purpose. The oldest merges (no `remapped_edges`) did not record what they moved, so for them the list can include a connection that the merge skipped. `in_index: true` means that the edge is still in the index and only its markdown is missing: nobody removed it.
+
+The repair follows a node through later merges to the one that kept it. It skips undone merges, endpoints that no longer exist, and connections that already exist in either direction, so a second run adds nothing. Each connection it writes gets a `repair_merged_connection` entry in the audit log, and the next run reads these entries. It stops before any write if a file it needs will not parse.
+
+Undo of a repaired merge takes the connections off the keeper again. If an earlier merge into the removed node had lost them, run the repair again after the undo: it gives them to the restored node. If the merge has no snapshot of the keeper (made before #69), undo restores the removed node only, and the keeper keeps the repaired connections.
 
 ## Consolidator
 
