@@ -618,9 +618,22 @@ class TestMultilingualModel:
         monkeypatch.setattr(reranker, "_model_cache", {})
         monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path))
 
-    def test_cache_check_finds_the_model(self, tmp_path):
+    def test_cache_check_finds_only_a_complete_model(self, tmp_path):
         assert reranker.model_is_cached(MULTILINGUAL) is False
-        (tmp_path / MULTILINGUAL_CACHE_DIR).mkdir()
+        model_dir = tmp_path / MULTILINGUAL_CACHE_DIR
+        model_dir.mkdir()
+        assert reranker.model_is_cached(MULTILINGUAL) is False
+
+        revision = "a" * 40
+        (model_dir / "refs").mkdir()
+        (model_dir / "refs" / "main").write_text(revision)
+        snapshot = model_dir / "snapshots" / revision
+        (snapshot / "onnx").mkdir(parents=True)
+        for name in ("config.json", "onnx/model_quint8_avx2.onnx", "tokenizer.json"):
+            (snapshot / name).write_text("x")
+        assert reranker.model_is_cached(MULTILINGUAL) is False
+
+        (snapshot / "tokenizer_config.json").write_text("x")
         assert reranker.model_is_cached(MULTILINGUAL) is True
 
     def test_preload_asks_fastembed_for_the_quantized_file(self, monkeypatch, tmp_path):
